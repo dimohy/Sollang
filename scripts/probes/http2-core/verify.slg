@@ -1,0 +1,1679 @@
+import std.net.http.http2 as server
+import std.net.http.http2.client as client
+import std.net.http.http2.core as core
+import std.net.http.http3.message as message
+import std.net.http.http3.qpack as qpack
+import sys.file as file
+
+# Checks std.net.http.http2.core without a transport and with a clock of its own. The
+# program writes the frames of the peer octet by octet and shows in words what the rules
+# tell and send. Each line of verify.stdout.txt follows from the number of the section in
+# RFC 9113 or from the limit in the comments of the module that stands at its case.
+
+struct Log {
+    text: [UInt8; ~]
+    ids: [core.RequestId; ~]
+    # The sent frames by their types, and the requests that ended early.
+    counts: [Int; ~]
+    # The content of all sent frames.
+    octets: Int
+    cancelled: Int
+    # The code of the last GOAWAY.
+    code: UInt64
+    # Whether only the numbers matter.
+    isQuiet: Bool
+}
+
+newLog isQuiet: Bool -> Log {
+    [UInt8; ~] => text
+    [core.RequestId; ~] => ids
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0; ~] => counts
+    Log { text: text, ids: ids, counts: counts, octets: 0, cancelled: 0, code: 0, isQuiet: isQuiet }
+}
+
+impl Log {
+    word: mut self, value: Text -> Unit {
+        self.isQuiet -> if { return }
+        UIntSize(0) => index!
+        index! < (value -> len) -> while {
+            self.text -> push(value -> byte(index!))
+            index! + 1 => index!
+        }
+    }
+
+    number: mut self, value: UInt64 -> Unit {
+        self.isQuiet -> if { return }
+        value >= 10 -> if { self -> number(value / 10) }
+        self.text -> push(UInt8(48 + value % 10))
+    }
+
+    named: mut self, name: Text, value: UInt64 -> Unit {
+        self -> word(name)
+        self -> number(value)
+    }
+
+    # Remembers the name of a request that the rules have made.
+    know: mut self, id: core.RequestId -> Unit {
+        self.ids -> push(id)
+    }
+
+    find: self, number: Int -> core.RequestId {
+        (self.ids -> len) - 1 => index!
+        index! > 0 and self.ids[index!].number != UInt64(number)
+            -> while { index! - 1 => index! }
+        self.ids[index!]
+    }
+
+    event: mut self, event: move core.Event -> Unit {
+        event -> when {
+            Request(request) {
+                self -> know(request.id)
+                self -> named(" request-", request.id.number)
+            }
+            Interim(reply) { self -> named(" interim-", reply.id.number) }
+            Reply(reply) { self -> named(" reply-", reply.id.number) }
+            Readable(id) { self -> named(" readable-", id.number) }
+            Writable(id) { self -> named(" writable-", id.number) }
+            Cancelled(cancellation) {
+                self.cancelled + 1 => self.cancelled
+                self -> named(" cancelled-", cancellation.id.number)
+                self -> cause(cancellation.cause)
+            }
+            Openable { self -> word(" openable") }
+            GoAway { self -> word(" goaway") }
+            PingAck { self -> word(" answer") }
+        }
+    }
+
+    cause: mut self, cause: core.Cause -> Unit {
+        cause -> when {
+            Reset(code) { self -> named(":reset-", code) }
+            Unprocessed { self -> word(":unprocessed") }
+            Malformed { self -> word(":malformed") }
+            TooLarge { self -> word(":large") }
+            Stalled { self -> word(":stalled") }
+            Disconnected { self -> word(":disconnected") }
+        }
+    }
+
+    # Shows the frames of a batch.
+    frames: mut self, batch: [UInt8] -> Unit {
+        # A client begins with 24 octets.
+        (batch -> len) > 0 and batch[0] == 'P' -> if { 24 } else { 0 } => at!
+        at! < (batch -> len) -> while {
+            Int(batch[at!]) * 65_536 + Int(batch[at! + 1]) * 256 + Int(batch[at! + 2]) => length
+            Int(batch[at! + 3]) => kind
+            store(self.counts, kind, self.counts[kind] + 1)
+            kind == 0 -> if { self.octets + length => self.octets }
+            self -> frame(kind, Int(batch[at! + 4]), wordAt(batch, at! + 5), length, codeAt(batch, at! + 5 + length))
+            at! + 9 + length => at!
+        }
+    }
+
+    # `last` holds the last four octets of the frame.
+    frame: mut self, kind: Int, flags: Int, id: UInt64, length: Int, last: UInt64 -> Unit {
+        kind -> when {
+            == 0 {
+                self -> named(" DATA-", id)
+                self -> named("(", UInt64(length))
+                self -> word(")")
+            }
+            == 1 { self -> named(" HEADERS-", id) }
+            == 3 {
+                self -> named(" RST-", id)
+                self -> named(":", last)
+            }
+            == 4 { self -> word(" SETTINGS") }
+            == 6 { self -> word(" PING") }
+            == 7 {
+                last => self.code
+                self -> named(" GOAWAY:", last)
+            }
+            == 8 { self -> named(" WINDOW-", id) }
+            else { self -> named(" frame-", UInt64(kind)) }
+        }
+        flags % 2 == 1 -> unless { return }
+        kind == 4 or kind == 6 -> if { self -> word("+ack") }
+        kind <= 1 -> if { self -> word("+end") }
+    }
+
+    show: mut self, title: Text -> Unit uses Console {
+        "$title:" -> print
+        self.text -> file.borrowBytes => source
+        source -> slice(0, source -> len) -> println
+        [UInt8; ~] => self.text
+    }
+}
+
+store numbers: mut [Int; ~], index: Int, number: Int -> Unit {
+    number => numbers[index]
+}
+
+wordAt bytes: [UInt8], at: Int -> UInt64 {
+    UInt64(bytes[at] % 128) * 16_777_216 + UInt64(bytes[at + 1]) * 65_536 + UInt64(bytes[at + 2]) * 256 + UInt64(bytes[at + 3])
+}
+
+codeAt bytes: [UInt8], at: Int -> UInt64 => UInt64(bytes[at] / 128) * 2_147_483_648 + wordAt(bytes, at)
+
+# ---- What the peer sends
+
+# The frames of the peer that have not been delivered yet.
+struct Wire {
+    octets: [UInt8; ~]
+}
+
+newWire: -> Wire {
+    [UInt8; ~] => octets
+    Wire { octets: octets }
+}
+
+impl Wire {
+    begin: mut self, length: Int, kind: Int, flags: Int, id: Int -> Unit {
+        self.octets -> push(UInt8(length / 65_536))
+        self.octets -> push(UInt8(length / 256 % 256))
+        self.octets -> push(UInt8(length % 256))
+        self.octets -> push(UInt8(kind))
+        self.octets -> push(UInt8(flags))
+        self -> word(id)
+    }
+
+    word: mut self, value: Int -> Unit {
+        self.octets -> push(UInt8(value / 16_777_216))
+        self.octets -> push(UInt8(value / 65_536 % 256))
+        self.octets -> push(UInt8(value / 256 % 256))
+        self.octets -> push(UInt8(value % 256))
+    }
+
+    fill: mut self, count: Int -> Unit {
+        0 => index!
+        index! < count -> while {
+            self.octets -> push('x')
+            index! + 1 => index!
+        }
+    }
+
+    preface: mut self -> Unit {
+        "PRI * HTTP/2.0" => first
+        appendText(self.octets, first)
+        [UInt8(13), 10, 13, 10] => gap
+        appendAll(self.octets, gap)
+        self.octets -> push('S')
+        self.octets -> push('M')
+        appendAll(self.octets, gap)
+    }
+
+    # SETTINGS with one value, or empty for the identifier 0.
+    settings: mut self, name: Int, value: Int -> Unit {
+        name == 0 -> if {
+            self -> begin(0, 4, 0, 0)
+            return
+        }
+        self -> begin(6, 4, 0, 0)
+        self.octets -> push(0)
+        self.octets -> push(UInt8(name))
+        self -> word(value)
+    }
+
+    confirm: mut self -> Unit {
+        self -> begin(0, 4, 1, 0)
+    }
+
+    data: mut self, id: Int, count: Int, isLast: Bool -> Unit {
+        self -> begin(count, 0, isLast -> if { 1 } else { 0 }, id)
+        self -> fill(count)
+    }
+
+    # DATA with `count` octets of padding, of which the first one tells the number of the
+    # others, and no content.
+    padding: mut self, id: Int, count: Int -> Unit {
+        self -> begin(count, 0, 8, id)
+        self.octets -> push(UInt8(count - 1))
+        self -> fill(count - 1)
+    }
+
+    window: mut self, id: Int, value: Int -> Unit {
+        self -> begin(4, 8, 0, id)
+        self -> word(value)
+    }
+
+    reset: mut self, id: Int, code: Int -> Unit {
+        self -> begin(4, 3, 0, id)
+        self -> word(code)
+    }
+
+    ping: mut self, flags: Int -> Unit {
+        self -> begin(8, 6, flags, 0)
+        self -> fill(8)
+    }
+
+    goAway: mut self, last: Int, code: Int -> Unit {
+        self -> begin(8, 7, 0, 0)
+        self -> word(last)
+        self -> word(code)
+    }
+
+    # HEADERS with "name=value|name=value|", each as a literal that enters no table.
+    head: mut self, id: Int, lines: Text, isLast: Bool -> Unit {
+        [UInt8; ~] => section!
+        UIntSize(0) => start!
+        start! < (lines -> len) -> while {
+            find(lines, '=', start!) => middle
+            find(lines, '|', middle) => end
+            section! -> push(0)
+            section! -> push(UInt8(middle - start!))
+            appendText(section!, lines -> slice(start!, middle - start!))
+            section! -> push(UInt8(end - middle - 1))
+            appendText(section!, lines -> slice(middle + 1, end - middle - 1))
+            end + 1 => start!
+        }
+        self -> begin(section! -> len, 1, isLast -> if { 5 } else { 4 }, id)
+        appendAll(self.octets, section!)
+    }
+
+    # One frame that changes nothing for a message. Stream 1 is closed and 3 is open.
+    # The section of stream `opened` is not complete.
+    useless: mut self, kind: Int, opened: Int -> Unit {
+        kind -> when {
+            == 0 { self -> ping(0) }
+            == 1 { self -> ping(1) }
+            == 2 { self -> settings(0, 0) }
+            == 3 {
+                self -> begin(5, 2, 0, 3)
+                self -> fill(5)
+            }
+            == 4 { self -> window(0, 1) }
+            == 5 { self -> window(3, 1) }
+            == 6 { self -> data(3, 0, false) }
+            == 7 {
+                self -> begin(1, 0, 8, 3)
+                self.octets -> push(0)
+            }
+            == 8 { self -> begin(0, 9, 0, opened) }
+            == 9 { self -> reset(1, 8) }
+            == 10 { self -> goAway(5, 0) }
+            == 11 { self -> data(1, 1, false) }
+            else { self -> begin(0, 99, 0, 0) }
+        }
+    }
+
+    get: mut self, id: Int -> Unit {
+        self -> head(id, ":method=GET|:scheme=https|:authority=peer.test|:path=/|", true)
+    }
+
+    post: mut self, id: Int -> Unit {
+        self -> head(id, ":method=POST|:scheme=https|:authority=peer.test|:path=/|", false)
+    }
+
+    reply: mut self, id: Int, isLast: Bool -> Unit {
+        self -> head(id, ":status=200|", isLast)
+    }
+
+    # HEADERS of an interim response with `count` fields. Each one counts 100 octets, the
+    # status 42.
+    interim: mut self, id: Int, count: Int -> Unit {
+        # Entry 8 of the static table is a status, and the name follows with its index.
+        [UInt8(8), 3, '1', '0', '3'; ~] => section!
+        0 => field!
+        field! < count -> while {
+            [UInt8(0), 3, 'x', '-', 'a', 65] => name
+            appendAll(section!, name)
+            0 => index!
+            index! < 65 -> while {
+                section! -> push('v')
+                index! + 1 => index!
+            }
+            field! + 1 => field!
+        }
+        self -> begin(section! -> len, 1, 4, id)
+        appendAll(self.octets, section!)
+    }
+}
+
+find text: Text, octet: UInt8, start: UIntSize -> UIntSize {
+    start => index!
+    (text -> byte(index!)) != octet -> while { index! + 1 => index! }
+    index!
+}
+
+appendText output: mut [UInt8; ~], text: Text -> Unit {
+    UIntSize(0) => index!
+    index! < (text -> len) -> while {
+        output -> push(text -> byte(index!))
+        index! + 1 => index!
+    }
+}
+
+appendAll output: mut [UInt8; ~], octets: [UInt8] -> Unit {
+    0 => index!
+    index! < (octets -> len) -> while {
+        output -> push(octets[index!])
+        index! + 1 => index!
+    }
+}
+
+# ---- What the owner of the rules does
+
+fieldLimits: -> qpack.Limits => qpack.Limits {
+    maxEncodedBytes: 65_536
+    maxSectionBytes: 16_384
+    maxFieldCount: 512
+}
+
+# Rules with the usual limits, in which a request may wait for `stall` milliseconds.
+createRules isServer: Bool, stall: UInt64 -> core.Core {
+    core.create(isServer, core.limits(), fieldLimits(), 32, stall) => rules!
+    rules! -> tick(1)
+    rules!
+}
+
+deliver rules: mut core.Core, wire: mut Wire -> Unit {
+    appendAll(rules.input, wire.octets)
+    [UInt8; ~] => wire.octets
+}
+
+# Tells everything until the peer has to do something, as the owner does before it waits.
+serve rules: mut core.Core, log: mut Log -> Unit {
+    true => goesOn!
+    goesOn! -> while {
+        rules -> next -> when {
+            Some(event) { log -> event(event) }
+            None { rules -> sweep(false) => goesOn! }
+        }
+    }
+}
+
+collect rules: mut core.Core, log: mut Log -> Unit {
+    true => goesOn!
+    goesOn! -> while {
+        rules -> takeOutput => batch
+        log -> frames(batch)
+        (batch -> len) > 0 => goesOn!
+    }
+}
+
+relay rules: mut core.Core, wire: mut Wire, log: mut Log -> Unit {
+    deliver(rules, wire)
+    serve(rules, log)
+    collect(rules, log)
+    rules -> isOver -> if { log -> word(" over") }
+}
+
+# Begins a connection for which both sides know the settings.
+settle rules: mut core.Core, isServer: Bool, log: mut Log -> Unit {
+    newWire() => wire!
+    isServer -> if { wire! -> preface }
+    wire! -> settings(0, 0)
+    wire! -> confirm
+    log.isQuiet => wasQuiet
+    true => log.isQuiet
+    relay(rules, wire!, log)
+    wasQuiet => log.isQuiet
+}
+
+ask rules: mut core.Core, log: mut Log, method: Text, length: Option<UInt64>, isComplete: Bool -> Unit {
+    message.requestWriter(method, "https", "peer.test", "/", length) -> when {
+        Ok(writer) { writer }
+        Err(_) { return }
+    } => writer
+    writer -> finish -> when {
+        Ok(head) { head }
+        Err(_) { return }
+    } => head
+    [UInt8; ~] => nothing
+    rules -> request(head, nothing, isComplete) -> when {
+        Ok(id) { log -> know(id) }
+        Err(_) { log -> word(" refused") }
+    }
+}
+
+headOf method: Text, status: Int, length: Option<UInt64> -> Option<message.ResponseHead> {
+    message.response(method, status, length) -> when {
+        Ok(writer) => writer -> finish -> when {
+            Ok(head) { Option<message.ResponseHead>.Some(head) }
+            Err(_) { Option<message.ResponseHead>.None }
+        }
+        Err(_) { Option<message.ResponseHead>.None }
+    }
+}
+
+pattern count: Int -> [UInt8; ~] {
+    [UInt8; ~] => content!
+    0 => index!
+    index! < count -> while {
+        content! -> push('y')
+        index! + 1 => index!
+    }
+    content!
+}
+
+# Answers a request completely.
+answer rules: mut core.Core, log: mut Log, id: Int, count: Int -> Unit {
+    headOf("GET", 200, Option<UInt64>.Some(UInt64(count))) -> when {
+        Some(head) {
+            pattern(count) => content
+            log -> find(id) => name
+            rules -> respond(name, head, content) -> when {
+                Ok {}
+                Err(_) { log -> word(" refused") }
+            }
+        }
+        None {}
+    }
+}
+
+# Reads what there is.
+readAll rules: mut core.Core, log: mut Log, id: Int -> Unit {
+    log -> find(id) => name
+    [UInt8; ~] => output!
+    rules -> read(name, output!, 1_000_000) => first
+    first -> when {
+        Data(count) { rules -> read(name, output!, 1_000_000) }
+        else { first }
+    } => last
+    log -> named(" read-", UInt64(output! -> len))
+    last -> when {
+        Data(_) { log -> word(":data") }
+        Pending { log -> word(":pending") }
+        End { log -> word(":end") }
+        Closed { log -> word(":closed") }
+    }
+}
+
+# A program that reads a few octets once for each event and never otherwise.
+struct Reader {
+    events: Int
+    octets: Int
+    ends: Int
+}
+
+impl Reader {
+    # Performs all events that come without a new sign of the peer.
+    run: mut self, rules: mut core.Core -> Unit {
+        true => goesOn!
+        goesOn! -> while { self -> perform(rules) => goesOn! }
+    }
+
+    # Performs one event. False when there is none.
+    perform: mut self, rules: mut core.Core -> Bool {
+        rules -> next -> when {
+            Some(event) {
+                self.events + 1 => self.events
+                event -> when {
+                    Request(request) { self -> read(rules, request.id) }
+                    Reply(reply) { self -> read(rules, reply.id) }
+                    Readable(id) { self -> read(rules, id) }
+                    else {}
+                }
+                true
+            }
+            None { false }
+        }
+    }
+
+    read: mut self, rules: mut core.Core, id: core.RequestId -> Unit {
+        [UInt8; ~] => output!
+        rules -> read(id, output!, 100) -> when {
+            End { self.ends + 1 => self.ends }
+            else {}
+        }
+        self.octets + (output! -> len) => self.octets
+    }
+
+    show: self, title: Text -> Unit uses Console {
+        "$title: octets=$(self.octets) ends=$(self.ends) events=$(self.events)" -> println
+    }
+}
+
+newReader: -> Reader => Reader { events: 0, octets: 0, ends: 0 }
+
+# ---- Cases of a client
+
+# RFC 9113 5.1.2: no request above the limit leaves after the acknowledgment of the
+# SETTINGS that contain it.
+heldRequests: -> Unit uses Console {
+    createRules(false, 0) => rules!
+    newLog(false) => log!
+    newWire() => wire!
+    relay(rules!, wire!, log!)
+    0 => index!
+    index! < 5 -> while {
+        ask(rules!, log!, "GET", Option<UInt64>.None, true)
+        index! + 1 => index!
+    }
+    wire! -> settings(3, 2)
+    wire! -> confirm
+    relay(rules!, wire!, log!)
+    log! -> show("five requests before SETTINGS with a limit of 2")
+    wire! -> reply(1, true)
+    relay(rules!, wire!, log!)
+    readAll(rules!, log!, 1)
+    relay(rules!, wire!, log!)
+    log! -> show("one answer")
+    # 6.8: the client did not send the other two. The server may not know about them.
+    wire! -> goAway(2_147_483_647, 0)
+    relay(rules!, wire!, log!)
+    log! -> show("GOAWAY that names no request")
+}
+
+# 5.1: what the server sends on a stream after its end must not take the response from a
+# program that has not read it yet.
+strays: -> Unit uses Console {
+    0 => kind!
+    kind! < 8 -> while {
+        createRules(false, 0) => rules!
+        newLog(false) => log!
+        settle(rules!, false, log!)
+        ask(rules!, log!, "GET", Option<UInt64>.None, true)
+        newWire() => wire!
+        relay(rules!, wire!, log!)
+        wire! -> reply(1, false)
+        wire! -> data(1, 1_000, true)
+        relay(rules!, wire!, log!)
+        [UInt8; ~] => log!.text
+        kind! -> when {
+            == 0 { "nothing" }
+            == 1 { "DATA" }
+            == 2 { "DATA without content" }
+            == 3 { "HEADERS" }
+            == 4 { "WINDOW_UPDATE of 0" }
+            == 5 { "WINDOW_UPDATE of 2^31 - 1" }
+            == 6 { "WINDOW_UPDATE of 5" }
+            else { "RST_STREAM" }
+        } => title
+        kind! -> when {
+            == 1 { wire! -> data(1, 5, false) }
+            == 2 { wire! -> data(1, 0, false) }
+            == 3 { wire! -> head(1, "x-a=b|", true) }
+            == 4 { wire! -> window(1, 0) }
+            == 5 { wire! -> window(1, 2_147_483_647) }
+            == 6 { wire! -> window(1, 5) }
+            == 7 { wire! -> reset(1, 0) }
+            else {}
+        }
+        relay(rules!, wire!, log!)
+        readAll(rules!, log!, 1)
+        log! -> show("after a complete response, $title")
+        kind! + 1 => kind!
+    }
+}
+
+# 5.1: a response to a request that this side has not sent.
+earlyReply: -> Unit uses Console {
+    createRules(false, 0) => rules!
+    newLog(false) => log!
+    settle(rules!, false, log!)
+    ask(rules!, log!, "GET", Option<UInt64>.None, true)
+    newWire() => wire!
+    wire! -> reply(1, true)
+    relay(rules!, wire!, log!)
+    log! -> show("an answer to a request that has not left")
+}
+
+# The heads of interim responses wait for the program, so all of them together have one
+# limit, that of a section.
+interimSizes: -> Unit uses Console {
+    [0, 40, 100] => fields
+    0 => index!
+    index! < 3 -> while {
+        createRules(false, 0) => rules!
+        newLog(false) => log!
+        settle(rules!, false, log!)
+        ask(rules!, log!, "GET", Option<UInt64>.None, true)
+        newWire() => wire!
+        relay(rules!, wire!, log!)
+        [UInt8; ~] => log!.text
+        0 => count!
+        count! < 5 -> while {
+            wire! -> interim(1, fields[index!])
+            count! + 1 => count!
+        }
+        wire! -> reply(1, true)
+        relay(rules!, wire!, log!)
+        log! -> show("5 interim heads of $(42 + 100 * fields[index!]) octets")
+        index! + 1 => index!
+    }
+}
+
+# A program that reads once for each event gets everything, also of a connection that has
+# ended: by the peer, because of a rule that the peer broke, or not at all.
+readOnce isServer: Bool -> Unit uses Console {
+    isServer -> if { "server" } else { "client" } => side
+    isServer -> if { 2 } else { 4 } => kinds
+    0 => kind!
+    kind! < kinds -> while {
+        createRules(isServer, 0) => rules!
+        newLog(true) => log!
+        settle(rules!, isServer, log!)
+        newWire() => wire!
+        isServer -> if { wire! -> post(1) } else {
+            ask(rules!, log!, "GET", Option<UInt64>.None, true)
+            relay(rules!, wire!, log!)
+            wire! -> reply(1, false)
+        }
+        wire! -> data(1, 950, false)
+        # The end can come together with the content or after everything was read.
+        kind! == 1 -> unless { wire! -> data(1, 50, true) }
+        newReader() => reader!
+        deliver(rules!, wire!)
+        kind! == 1 -> if { reader! -> run(rules!) }
+        kind! == 1 -> if { wire! -> data(1, 50, true) }
+        kind! == 3 -> if { wire! -> data(9, 5, false) }
+        deliver(rules!, wire!)
+        kind! == 2 -> if {
+            # After some events everything has arrived, and then the peer ends the connection.
+            0 => count!
+            count! < 5 -> while {
+                reader! -> perform(rules!) => isEvent
+                count! + 1 => count!
+            }
+            rules! -> endInput
+            rules! -> end(core.Ending.Peer(0))
+        }
+        reader! -> run(rules!)
+        kind! -> when {
+            == 0 { "at once" }
+            == 1 { "in two parts" }
+            == 2 { "before the end of the connection" }
+            else { "before an error of the peer" }
+        } => title
+        reader! -> show("a $side that reads 100 of 1000 octets for each event, $title")
+        kind! + 1 => kind!
+    }
+}
+
+# 5.4.1 and 6.8: what the server had sent before it broke a rule counts.
+beforeError: -> Unit uses Console {
+    0 => kind!
+    kind! < 2 -> while {
+        createRules(false, 0) => rules!
+        newLog(false) => log!
+        settle(rules!, false, log!)
+        ask(rules!, log!, "GET", Option<UInt64>.None, true)
+        ask(rules!, log!, "GET", Option<UInt64>.None, true)
+        ask(rules!, log!, "GET", Option<UInt64>.None, true)
+        newWire() => wire!
+        relay(rules!, wire!, log!)
+        [UInt8; ~] => log!.text
+        wire! -> reply(1, false)
+        wire! -> data(1, 1_000, true)
+        kind! == 1 -> if { wire! -> goAway(3, 0) }
+        wire! -> data(9, 5, false)
+        relay(rules!, wire!, log!)
+        readAll(rules!, log!, 1)
+        log! -> show(kind! == 0 -> if { "a complete response before an error" } else { "the same with GOAWAY before the error" })
+        kind! + 1 => kind!
+    }
+}
+
+# 8.7: a request of which nothing has left can be sent again.
+neverLeft: -> Unit uses Console {
+    createRules(false, 0) => rules!
+    newLog(false) => log!
+    newWire() => wire!
+    wire! -> settings(3, 1)
+    wire! -> confirm
+    relay(rules!, wire!, log!)
+    [UInt8; ~] => log!.text
+    ask(rules!, log!, "GET", Option<UInt64>.None, true)
+    relay(rules!, wire!, log!)
+    wire! -> settings(3, 2)
+    relay(rules!, wire!, log!)
+    ask(rules!, log!, "GET", Option<UInt64>.None, true)
+    rules! -> endInput
+    rules! -> end(core.Ending.Peer(0))
+    relay(rules!, wire!, log!)
+    log! -> show("the end with one request that has left and one that has not")
+}
+
+# A function of its own, because the C# compiler takes a call of a method with the name
+# `cancel` for the end of its receiver.
+giveUp rules: mut core.Core, id: core.RequestId, code: UInt64 -> Unit {
+    rules -> cancel(id, code)
+}
+
+# 7: a code has 32 bits. Any other number stands for a cancelled request.
+cancelCodes: -> Unit uses Console {
+    [UInt64(0), 4_294_967_295, 4_294_967_296, 18_446_744_073_709_551_615] => codes
+    createRules(false, 0) => rules!
+    newLog(false) => log!
+    settle(rules!, false, log!)
+    newWire() => wire!
+    0 => index!
+    index! < 4 -> while {
+        ask(rules!, log!, "GET", Option<UInt64>.None, true)
+        relay(rules!, wire!, log!)
+        log! -> find(2 * index! + 1) => id
+        giveUp(rules!, id, codes[index!])
+        relay(rules!, wire!, log!)
+        index! + 1 => index!
+    }
+    log! -> show("requests that are cancelled with 0, 2^32 - 1, 2^32 and 2^64 - 1")
+}
+
+# 5.1: the server does not know yet that the client has given up 1,000 requests, and its
+# answers to them must not end the connection.
+manyCancelled: -> Unit uses Console {
+    core.limits() => limits!
+    2_000 => limits!.maxStreams
+    core.create(false, limits!, fieldLimits(), 32, 0) => rules!
+    rules! -> tick(1)
+    newLog(true) => log!
+    newWire() => wire!
+    wire! -> settings(3, 2_000)
+    wire! -> confirm
+    relay(rules!, wire!, log!)
+    0 => index!
+    index! < 1_001 -> while {
+        ask(rules!, log!, "GET", Option<UInt64>.None, true)
+        index! + 1 => index!
+    }
+    collect(rules!, log!)
+    0 => index!
+    index! < 1_000 -> while {
+        log! -> find(2 * index! + 1) => id
+        rules! -> cancel(id, 8)
+        index! + 1 => index!
+    }
+    0 => index!
+    index! < 1_001 -> while {
+        wire! -> reply(2 * index! + 1, false)
+        wire! -> data(2 * index! + 1, 5, true)
+        index! + 1 => index!
+    }
+    relay(rules!, wire!, log!)
+    false => log!.isQuiet
+    readAll(rules!, log!, 2_001)
+    log! -> named(" RST=", UInt64(log!.counts[3]))
+    log! -> named(" GOAWAY=", UInt64(log!.counts[7]))
+    log! -> show("answers to 1,000 cancelled requests and one more")
+}
+
+# 6.7: only the same eight octets answer a PING.
+pingAnswers: -> Unit uses Console {
+    [0, 1, 4, 7, 8] => places
+    0 => index!
+    index! < 5 -> while {
+        createRules(false, 0) => rules!
+        newLog(false) => log!
+        settle(rules!, false, log!)
+        rules! -> ping -> unless { log! -> word(" no ping") }
+        rules! -> takeOutput => batch
+        # The answer has the same payload, but one octet of it is wrong.
+        appendAll(rules!.input, answerTo(batch, places[index!]))
+        serve(rules!, log!)
+        log! -> show("a PING answer that differs at $(places[index!])")
+        index! + 1 => index!
+    }
+}
+
+# The answer to the only frame of `batch`, whose octet at `wrong` is another one.
+answerTo batch: [UInt8], wrong: Int -> [UInt8; ~] {
+    [UInt8; ~] => octets!
+    0 => index!
+    index! < (batch -> len) -> while {
+        batch[index!] => octet
+        index! == 4 -> if { UInt8(1) } else {
+            index! == 9 + wrong -> if { 255 - octet } else { octet }
+        } => changed
+        octets! -> push(changed)
+        index! + 1 => index!
+    }
+    octets!
+}
+
+# ---- Cases of a server
+
+# 5.1.2 and 8.7: a client that has not seen the SETTINGS of the server can send as many
+# requests as it wants, and what it sends for those that were refused is no error.
+earlyRequests: -> Unit uses Console {
+    createRules(true, 0) => rules!
+    newLog(true) => log!
+    newWire() => wire!
+    wire! -> preface
+    wire! -> settings(0, 0)
+    0 => index!
+    index! < 700 -> while {
+        wire! -> post(2 * index! + 1)
+        index! + 1 => index!
+    }
+    relay(rules!, wire!, log!)
+    wire! -> confirm
+    0 => index!
+    index! < 700 -> while {
+        wire! -> data(2 * index! + 1, 5, false)
+        wire! -> head(2 * index! + 1, "x-a=b|", true)
+        index! + 1 => index!
+    }
+    relay(rules!, wire!, log!)
+    false => log!.isQuiet
+    log! -> named(" active=", UInt64(rules! -> active))
+    log! -> named(" RST=", UInt64(log!.counts[3]))
+    log! -> named(" GOAWAY=", UInt64(log!.counts[7]))
+    log! -> show("700 early requests with trailers")
+}
+
+# How many refused requests a client may send that never confirms the SETTINGS, and how
+# many that knows them.
+refusals isConfirmed: Bool, title: Text -> Unit uses Console {
+    createRules(true, 0) => rules!
+    newLog(true) => log!
+    newWire() => wire!
+    wire! -> preface
+    wire! -> settings(0, 0)
+    isConfirmed -> if { wire! -> confirm }
+    0 => count!
+    count! < 10_000 and not (rules! -> isOver) -> while {
+        wire! -> post(2 * count! + 1)
+        relay(rules!, wire!, log!)
+        count! + 1 => count!
+    }
+    log! -> showEnd(title, count!)
+}
+
+impl Log {
+    # Shows how a quiet connection has ended, or that it goes on.
+    showEnd: mut self, title: Text, count: Int -> Unit uses Console {
+        false => self.isQuiet
+        self -> named(" after ", UInt64(count))
+        self.counts[7] == 0 -> if { self -> word(" open") } else { self -> named(" GOAWAY:", self.code) }
+        self -> show(title)
+    }
+}
+
+# RFC 7541 and CVE-2016-6581: one entry of 4,000 octets in the table, which the following
+# sections repeat 262 times with two octets each. No section may cost much more than its
+# size over and over again.
+tableBomb: -> Unit uses Console {
+    createRules(true, 0) => rules!
+    newLog(true) => log!
+    settle(rules!, true, log!)
+    newWire() => wire!
+    # :method GET, :scheme https and :path / of the static table and a new entry.
+    [UInt8(130), 135, 132, 65, 9; ~] => first!
+    appendText(first!, "peer.test")
+    first! -> push(64)
+    first! -> push(127)
+    first! -> push(UInt8((4_000 - 127) % 128 + 128))
+    first! -> push(UInt8((4_000 - 127) / 128))
+    0 => index!
+    index! < 4_000 -> while {
+        first! -> push('x')
+        index! + 1 => index!
+    }
+    first! -> push(0)
+    wire! -> begin(first! -> len, 1, 5, 1)
+    appendAll(wire!.octets, first!)
+    relay(rules!, wire!, log!)
+    0 => count!
+    count! < 10_000 and not (rules! -> isOver) -> while {
+        wire! -> begin(524, 1, 5, 2 * count! + 3)
+        0 => index!
+        index! < 262 -> while {
+            wire!.octets -> push(126)
+            wire!.octets -> push(0)
+            index! + 1 => index!
+        }
+        relay(rules!, wire!, log!)
+        count! + 1 => count!
+    }
+    log! -> showEnd("sections of 524 octets that stand for 1 MiB", count!)
+}
+
+# 6.9.2 and 10.5: a SETTINGS frame that gives each of 100 streams one octet more makes the
+# server send 100 frames.
+smallWindows: -> Unit uses Console {
+    createRules(true, 0) => rules!
+    newLog(true) => log!
+    settle(rules!, true, log!)
+    newWire() => wire!
+    wire! -> settings(4, 0)
+    0 => index!
+    index! < 100 -> while {
+        wire! -> get(2 * index! + 1)
+        index! + 1 => index!
+    }
+    relay(rules!, wire!, log!)
+    0 => index!
+    index! < 100 -> while {
+        answer(rules!, log!, 2 * index! + 1, 100_000)
+        index! + 1 => index!
+    }
+    relay(rules!, wire!, log!)
+    1 => count!
+    count! < 10_000 and not (rules! -> isOver) -> while {
+        wire! -> settings(4, count!)
+        relay(rules!, wire!, log!)
+        count! + 1 => count!
+    }
+    log! -> showEnd("SETTINGS with one octet more for 100 streams", count!)
+}
+
+# 8.1 and RFC 9110 9.3.2: a program that treats HEAD like GET.
+headContent: -> Unit uses Console {
+    createRules(true, 0) => rules!
+    newLog(false) => log!
+    settle(rules!, true, log!)
+    newWire() => wire!
+    wire! -> head(1, ":method=HEAD|:scheme=https|:authority=peer.test|:path=/|", true)
+    relay(rules!, wire!, log!)
+    log! -> find(1) => id
+    headOf("HEAD", 200, Option<UInt64>.Some(30_000)) -> when {
+        Some(head) { rules! -> answer(id, head) => begun }
+        None {}
+    }
+    pattern(10_000) => content
+    0 => index!
+    index! < 3 -> while {
+        rules! -> write(id, content, 0) -> when {
+            Ok(count) { log! -> named(" taken-", UInt64(count)) }
+            Err(_) { log! -> word(" refused") }
+        }
+        index! + 1 => index!
+    }
+    message.trailerWriter() => trailers!
+    trailers! -> field("x-sum", "1") => added
+    rules! -> finish(id, trailers!) -> when {
+        Ok { log! -> word(" finished") }
+        Err(_) { log! -> word(" refused") }
+    }
+    relay(rules!, wire!, log!)
+    log! -> show("content for HEAD")
+}
+
+# ---- Frames that change nothing (10.5)
+
+# One client in 60 seconds of the clock with `rate` requests in each of them. After each
+# one it asks with PING, and grants a window for a small part of the content on both the
+# stream and the connection.
+busyClient rate: Int -> Unit uses Console {
+    createRules(true, 60_000) => rules!
+    newLog(true) => log!
+    settle(rules!, true, log!)
+    newWire() => wire!
+    0 => count!
+    count! < rate * 60 and not (rules! -> isOver)
+        -> while {
+            rules! -> tick(UInt64(1 + count! * 1_000 / rate))
+            2 * count! + 1 => id
+            wire! -> get(id)
+            relay(rules!, wire!, log!)
+            answer(rules!, log!, id, 1)
+            wire! -> window(id, 1)
+            wire! -> window(0, 1)
+            wire! -> ping(0)
+            relay(rules!, wire!, log!)
+            count! + 1 => count!
+        }
+    log! -> showEnd("$rate requests in a second with small windows and PING", count!)
+}
+
+# The same with one stream, on which the peer sends small pieces of content and the
+# program reads each of them.
+busyStream rate: Int -> Unit uses Console {
+    createRules(true, 60_000) => rules!
+    newLog(true) => log!
+    settle(rules!, true, log!)
+    newWire() => wire!
+    wire! -> post(1)
+    relay(rules!, wire!, log!)
+    0 => count!
+    count! < rate * 60 and not (rules! -> isOver)
+        -> while {
+            rules! -> tick(UInt64(1 + count! * 1_000 / rate))
+            wire! -> data(1, 1, false)
+            wire! -> ping(0)
+            relay(rules!, wire!, log!)
+            readAll(rules!, log!, 1)
+            count! + 1 => count!
+        }
+    log! -> showEnd("$rate pieces of one octet in a second with PING", count!)
+}
+
+# Every kind of frame that changes nothing, sent over and over again to either side.
+floods isServer: Bool -> Unit uses Console {
+    isServer -> if { "server" } else { "client" } => side
+    0 => kind!
+    kind! < 13 -> while {
+        createRules(isServer, 0) => rules!
+        newLog(true) => log!
+        settle(rules!, isServer, log!)
+        newWire() => wire!
+        # Stream 1 is over, and 3 goes on.
+        0 => index!
+        index! < 2 -> while {
+            isServer -> if { wire! -> post(2 * index! + 1) } else { ask(rules!, log!, "GET", Option<UInt64>.None, true) }
+            relay(rules!, wire!, log!)
+            isServer -> unless { wire! -> reply(2 * index! + 1, false) }
+            index! + 1 => index!
+        }
+        wire! -> reset(1, 8)
+        relay(rules!, wire!, log!)
+        kind! == 8 -> if { wire! -> begin(0, 1, 0, isServer -> if { 5 } else { 3 }) }
+        0 => count!
+        count! < 100_000 and not (rules! -> isOver) -> while {
+            wire! -> useless(kind!, isServer -> if { 5 } else { 3 })
+            relay(rules!, wire!, log!)
+            count! + 1 => count!
+        }
+        kind! -> when {
+            == 0 { "PING" }
+            == 1 { "answers to PING" }
+            == 2 { "SETTINGS" }
+            == 3 { "PRIORITY" }
+            == 4 { "WINDOW_UPDATE of 1 for the connection" }
+            == 5 { "WINDOW_UPDATE of 1 for a stream" }
+            == 6 { "DATA without content" }
+            == 7 { "DATA with padding only" }
+            == 8 { "CONTINUATION without content" }
+            == 9 { "RST_STREAM for a closed stream" }
+            == 10 { "GOAWAY" }
+            == 11 { "DATA for a closed stream" }
+            else { "frames of an unknown type" }
+        } => title
+        log! -> showEnd("$title to a $side", count!)
+        kind! + 1 => kind!
+    }
+}
+
+pingFlood: -> Unit uses Console {
+    createRules(true, 0) => rules!
+    newLog(true) => log!
+    settle(rules!, true, log!)
+    newWire() => wire!
+    0 => count!
+    count! < 100_000 and not (rules! -> isOver) -> while {
+        wire! -> ping(0)
+        relay(rules!, wire!, log!)
+        count! + 1 => count!
+    }
+    log! -> showEnd("PING without work", count!)
+}
+
+# ---- Requests that wait for the peer
+
+# The program needs 200 of the 1,000 milliseconds for each of 20 events, while everything
+# that the requests need has long arrived at the transport.
+lateProgram: -> Unit uses Console {
+    createRules(true, 1_000) => rules!
+    newLog(true) => log!
+    settle(rules!, true, log!)
+    newWire() => wire!
+    0 => index!
+    index! < 20 -> while {
+        wire! -> post(2 * index! + 1)
+        index! + 1 => index!
+    }
+    deliver(rules!, wire!)
+    0 => index!
+    index! < 20 -> while {
+        rules! -> tick(UInt64(1 + 200 * index!))
+        rules! -> next -> when {
+            Some(event) { log! -> event(event) }
+            None {}
+        }
+        readAll(rules!, log!, 2 * index! + 1)
+        index! + 1 => index!
+    }
+    0 => index!
+    index! < 20 -> while {
+        wire! -> data(2 * index! + 1, 100, true)
+        index! + 1 => index!
+    }
+    relay(rules!, wire!, log!)
+    false => log!.isQuiet
+    log! -> named(" cancelled=", UInt64(log!.cancelled))
+    readAll(rules!, log!, 1)
+    readAll(rules!, log!, 39)
+    log! -> show("20 events of a slow program")
+}
+
+# The same limit when the client is the reason. The bar stands after seven eighths of it.
+lateContent: -> Unit uses Console {
+    createRules(true, 1_000) => rules!
+    newLog(false) => log!
+    settle(rules!, true, log!)
+    newWire() => wire!
+    wire! -> post(1)
+    relay(rules!, wire!, log!)
+    readAll(rules!, log!, 1)
+    0 => round!
+    round! < 20 -> while {
+        rules! -> tick(UInt64(1 + 125 * (round! + 1)))
+        relay(rules!, wire!, log!)
+        round! == 6 -> if { log! -> word(" |") }
+        round! + 1 => round!
+    }
+    log! -> show("content that does not come")
+}
+
+# 100 responses of 20,000 octets share the window of the connection, and the client grants
+# `piece` octets of it every 500 milliseconds. Each response waits much longer than the
+# limit for its turn, but the client takes what it can.
+sharedWindow piece: Int, title: Text -> Unit uses Console {
+    createRules(true, 1_000) => rules!
+    newLog(true) => log!
+    settle(rules!, true, log!)
+    newWire() => wire!
+    0 => index!
+    index! < 100 -> while {
+        wire! -> get(2 * index! + 1)
+        index! + 1 => index!
+    }
+    relay(rules!, wire!, log!)
+    0 => index!
+    index! < 100 -> while {
+        answer(rules!, log!, 2 * index! + 1, 20_000)
+        index! + 1 => index!
+    }
+    relay(rules!, wire!, log!)
+    0 => round!
+    round! < 200 and (rules! -> active) > 0 -> while {
+        rules! -> tick(UInt64(1 + 500 * (round! + 1)))
+        piece > 0 -> if { wire! -> window(0, piece) }
+        relay(rules!, wire!, log!)
+        round! + 1 => round!
+    }
+    false => log!.isQuiet
+    log! -> named(" active=", UInt64(rules! -> active))
+    log! -> named(" cancelled=", UInt64(log!.cancelled))
+    log! -> named(" RST=", UInt64(log!.counts[3]))
+    log! -> show(title)
+}
+
+# Lets `millis` pass, in which the owner looks for a stalled request every 125
+# milliseconds, and returns the time after that.
+pass rules: mut core.Core, wire: mut Wire, log: mut Log, start: Int, millis: Int -> Int {
+    start => now!
+    now! < start + millis -> while {
+        now! + 125 => now!
+        rules -> tick(UInt64(now!))
+        relay(rules, wire, log)
+    }
+    now!
+}
+
+# Begins `count` requests of either side whose content the program wants.
+beginMany rules: mut core.Core, isServer: Bool, wire: mut Wire, log: mut Log, count: Int -> Unit {
+    0 => index!
+    index! < count -> while {
+        2 * index! + 1 => id
+        isServer -> if { wire -> post(id) } else { ask(rules, log, "GET", Option<UInt64>.None, true) }
+        relay(rules, wire, log)
+        isServer -> unless { wire -> reply(id, false) }
+        relay(rules, wire, log)
+        readAll(rules, log, id)
+        index! + 1 => index!
+    }
+}
+
+# 20 messages come one after the other, each in 10 parts with 125 milliseconds between
+# them. All but the first wait much longer than the limit of a second, but the peer sends
+# all the time.
+messagesInTurn isServer: Bool -> Unit uses Console {
+    createRules(isServer, 1_000) => rules!
+    newLog(true) => log!
+    settle(rules!, isServer, log!)
+    newWire() => wire!
+    beginMany(rules!, isServer, wire!, log!, 20)
+    1 => now!
+    0 => part!
+    part! < 200 -> while {
+        2 * (part! / 10) + 1 => id
+        wire! -> data(id, 1_000, part! % 10 == 9)
+        pass(rules!, wire!, log!, now!, 125) => now!
+        readAll(rules!, log!, id)
+        part! + 1 => part!
+    }
+    false => log!.isQuiet
+    log! -> named(" cancelled=", UInt64(log!.cancelled))
+    log! -> named(" RST=", UInt64(log!.counts[3]))
+    log! -> show(isServer -> if { "20 requests whose content comes in turn" } else { "20 responses that come in turn" })
+}
+
+# A request that gets nothing beside another one that does not stop. It ends when that one
+# is over and the peer sends nothing more.
+silentOne isServer: Bool -> Unit uses Console {
+    createRules(isServer, 1_000) => rules!
+    newLog(true) => log!
+    settle(rules!, isServer, log!)
+    newWire() => wire!
+    beginMany(rules!, isServer, wire!, log!, 2)
+    1 => now!
+    0 => part!
+    part! < 40 -> while {
+        wire! -> data(1, 100, part! == 39)
+        pass(rules!, wire!, log!, now!, 125) => now!
+        readAll(rules!, log!, 1)
+        part! + 1 => part!
+    }
+    false => log!.isQuiet
+    log! -> named(" cancelled=", UInt64(log!.cancelled))
+    pass(rules!, wire!, log!, now!, 1_000) => bar
+    log! -> word(" |")
+    pass(rules!, wire!, log!, bar, 500) => end
+    log! -> show(isServer -> if { "a silent request beside a busy one" } else { "a silent response beside a busy one" })
+}
+
+# The program does not read the first message, which fills the window of the connection.
+# The peer can send nothing of the second one until that changes.
+fullWindow isServer: Bool -> Unit uses Console {
+    core.limits() => limits!
+    65_535 => limits!.connectionWindow
+    core.create(isServer, limits!, fieldLimits(), 32, 1_000) => rules!
+    rules! -> tick(1)
+    newLog(true) => log!
+    settle(rules!, isServer, log!)
+    newWire() => wire!
+    beginMany(rules!, isServer, wire!, log!, 2)
+    readAll(rules!, log!, 3)
+    0 => part!
+    part! < 4 -> while {
+        wire! -> data(1, part! == 3 -> if { 16_383 } else { 16_384 }, false)
+        part! + 1 => part!
+    }
+    pass(rules!, wire!, log!, 1, 5_000) => now
+    false => log!.isQuiet
+    log! -> named(" cancelled=", UInt64(log!.cancelled))
+    readAll(rules!, log!, 1)
+    collect(rules!, log!)
+    pass(rules!, wire!, log!, now, 1_000) => bar
+    log! -> word(" |")
+    pass(rules!, wire!, log!, bar, 500) => end
+    log! -> show(isServer -> if { "a request behind unread content" } else { "a response behind unread content" })
+}
+
+# 100 messages of 20,000 octets wait for the window of the connection, of which the peer
+# grants a part every half second. The owner looks more often than that.
+contentInTurn isServer: Bool -> Unit uses Console {
+    createRules(isServer, 1_000) => rules!
+    newLog(true) => log!
+    settle(rules!, isServer, log!)
+    newWire() => wire!
+    wire! -> settings(4, 1_000_000)
+    0 => index!
+    index! < 100 -> while {
+        2 * index! + 1 => id
+        isServer -> if {
+            wire! -> get(id)
+            relay(rules!, wire!, log!)
+            answer(rules!, log!, id, 20_000)
+        } else { sendWhole(rules!, log!, 20_000) }
+        index! + 1 => index!
+    }
+    relay(rules!, wire!, log!)
+    1 => now!
+    0 => round!
+    round! < 200 and log!.counts[0] < 1_000_000 and (rules! -> active) > 0
+        -> while {
+            wire! -> window(0, 20_000)
+            pass(rules!, wire!, log!, now!, 500) => now!
+            isServer -> unless { answerAll(wire!, log!, round!) }
+            round! + 1 => round!
+        }
+    false => log!.isQuiet
+    log! -> named(" cancelled=", UInt64(log!.cancelled))
+    log! -> named(" RST=", UInt64(log!.counts[3]))
+    log! -> show(isServer -> if { "100 responses that share a window that opens slowly" } else { "100 requests that share a window that opens slowly" })
+}
+
+# A complete request with content.
+sendWhole rules: mut core.Core, log: mut Log, count: Int -> Unit {
+    message.requestWriter("POST", "https", "peer.test", "/", Option<UInt64>.Some(UInt64(count))) -> when {
+        Ok(writer) { writer }
+        Err(_) { return }
+    } => writer
+    writer -> finish -> when {
+        Ok(head) { head }
+        Err(_) { return }
+    } => head
+    pattern(count) => content
+    rules -> request(head, content, true) -> when {
+        Ok(id) { log -> know(id) }
+        Err(_) { log -> word(" refused") }
+    }
+}
+
+# The server answers everything once the whole content has come after 97 rounds.
+answerAll wire: mut Wire, log: ref Log, round: Int -> Unit {
+    round == 97 -> unless { return }
+    0 => index!
+    index! < 100 -> while {
+        wire -> reply(2 * index! + 1, true)
+        index! + 1 => index!
+    }
+}
+
+# A peer that takes nothing of one stream while others move is still the reason.
+shutStream: -> Unit uses Console {
+    createRules(true, 1_000) => rules!
+    newLog(true) => log!
+    settle(rules!, true, log!)
+    newWire() => wire!
+    wire! -> settings(4, 1_000)
+    wire! -> window(0, 1_000_000)
+    wire! -> get(1)
+    wire! -> get(3)
+    relay(rules!, wire!, log!)
+    answer(rules!, log!, 1, 100_000)
+    answer(rules!, log!, 3, 100_000)
+    false => log!.isQuiet
+    [UInt8; ~] => log!.text
+    1 => now!
+    0 => round!
+    round! < 10 -> while {
+        wire! -> window(3, 1_000)
+        pass(rules!, wire!, log!, now!, 125) => now!
+        round! + 1 => round!
+    }
+    log! -> show("a stream whose window stays shut beside another one")
+}
+
+# The program has not ended its request, so the server may wait for the rest of it.
+openRequest: -> Unit uses Console {
+    createRules(false, 1_000) => rules!
+    newLog(false) => log!
+    settle(rules!, false, log!)
+    newWire() => wire!
+    ask(rules!, log!, "POST", Option<UInt64>.None, false)
+    relay(rules!, wire!, log!)
+    wire! -> reply(1, false)
+    relay(rules!, wire!, log!)
+    readAll(rules!, log!, 1)
+    [UInt8; ~] => log!.text
+    pass(rules!, wire!, log!, 1, 5_000) => bar
+    log! -> word(" |")
+    log! -> find(1) => id
+    message.trailerWriter() => nothing
+    rules! -> finish(id, nothing) => ended
+    pass(rules!, wire!, log!, bar, 1_500) => end
+    log! -> show("a response that may wait for the rest of the request")
+}
+
+# ---- A peer and a program that are both busy
+
+# The request that has room for content.
+roomOf event: ref core.Event -> Option<core.RequestId> => event -> when {
+    Writable(id) { Option<core.RequestId>.Some(id) }
+    else { Option<core.RequestId>.None }
+}
+
+# 20 streams have windows for a long time, and the program goes on to send on all of them.
+# What the peer sends meanwhile reaches it after a few events, and PING is answered. The
+# numbers count the events after the frames of the peer have arrived.
+besideWork isServer: Bool -> Unit uses Console {
+    core.limits() => limits!
+    21 => limits!.maxStreams
+    core.create(isServer, limits!, fieldLimits(), 32, 0) => rules!
+    rules! -> tick(1)
+    newLog(true) => log!
+    settle(rules!, isServer, log!)
+    newWire() => wire!
+    wire! -> settings(4, 1_000_000_000)
+    wire! -> window(0, 1_000_000_000)
+    isServer -> unless { ask(rules!, log!, "GET", Option<UInt64>.None, true) }
+    0 => index!
+    index! < 20 -> while {
+        isServer -> if { wire! -> get(2 * index! + 1) } else { ask(rules!, log!, "POST", Option<UInt64>.None, false) }
+        index! + 1 => index!
+    }
+    relay(rules!, wire!, log!)
+    # One more has to wait for a free stream.
+    isServer -> unless { ask(rules!, log!, "GET", Option<UInt64>.None, true) }
+    pattern(262_144) => content
+    isServer -> if { 1 } else { 3 } => first
+    0 => index!
+    index! < 20 -> while {
+        log! -> find(2 * index! + first) => id
+        isServer -> if { beginAnswer(rules!, id) }
+        rules! -> write(id, content, 0) => taken
+        index! + 1 => index!
+    }
+    0 => count!
+    count! < 1_000 -> while {
+        count! == 100 -> if {
+            wire! -> ping(0)
+            isServer -> if { wire! -> get(41) } else {
+                wire! -> reply(1, false)
+                wire! -> data(1, 8, true)
+            }
+            wire! -> reset(5, 8)
+        }
+        # One pass of the owner.
+        rules! -> takeOutput => batch
+        log!.counts[6] => answers
+        log! -> frames(batch)
+        log!.counts[6] > answers -> if { log! -> tell(" PING+ack after ", count! - 100) }
+        rules! -> wantsInput -> if { deliver(rules!, wire!) }
+        rules! -> next -> when {
+            Some(event) {
+                roomOf(event) -> when {
+                    Some(id) { rules! -> write(id, content, 0) => taken }
+                    None {
+                        false => log!.isQuiet
+                        log! -> event(event)
+                        true => log!.isQuiet
+                        log! -> tell(" after ", count! - 99)
+                    }
+                }
+            }
+            None { deliver(rules!, wire!) }
+        }
+        count! + 1 => count!
+    }
+    false => log!.isQuiet
+    log! -> show(isServer -> if { "a client beside 20 downloads" } else { "a server beside 20 uploads" })
+}
+
+# Begins a response whose content follows.
+beginAnswer rules: mut core.Core, id: core.RequestId -> Unit {
+    headOf("GET", 200, Option<UInt64>.None) -> when {
+        Some(head) { rules -> answer(id, head) => begun }
+        None {}
+    }
+}
+
+impl Log {
+    # A number also in a quiet case.
+    tell: mut self, name: Text, value: Int -> Unit {
+        self.isQuiet => wasQuiet
+        false => self.isQuiet
+        self -> named(name, UInt64(value))
+        wasQuiet => self.isQuiet
+    }
+}
+
+# 6.9: a peer that reads a few octets at a time gives each of them back, on the stream and
+# on the connection. That can take a WINDOW_UPDATE for each octet of a message, and more of
+# them arrive at once when this side is slow.
+givenBack isServer: Bool, window: Int, burst: Int -> Unit uses Console {
+    createRules(isServer, 0) => rules!
+    newLog(true) => log!
+    settle(rules!, isServer, log!)
+    newWire() => wire!
+    wire! -> settings(4, window)
+    isServer -> if { wire! -> get(1) }
+    relay(rules!, wire!, log!)
+    isServer -> if { answer(rules!, log!, 1, 200_000) } else { sendWhole(rules!, log!, 200_000) }
+    relay(rules!, wire!, log!)
+    0 => returned!
+    returned! < log!.octets and not (rules! -> isOver)
+        -> while {
+            0 => index!
+            index! < burst and returned! < log!.octets -> while {
+                wire! -> window(0, 1)
+                wire! -> window(1, 1)
+                returned! + 1 => returned!
+                index! + 1 => index!
+            }
+            relay(rules!, wire!, log!)
+        }
+    isServer -> if { "client" } else { "server" } => side
+    log! -> showEnd("a $side with a window of $window that gives back single octets, $burst at once", log!.octets)
+}
+
+# The same frames without content that they give back.
+creditWithoutContent: -> Unit uses Console {
+    createRules(true, 0) => rules!
+    newLog(true) => log!
+    settle(rules!, true, log!)
+    newWire() => wire!
+    wire! -> get(1)
+    relay(rules!, wire!, log!)
+    answer(rules!, log!, 1, 10_000)
+    relay(rules!, wire!, log!)
+    0 => count!
+    count! < 100_000 and not (rules! -> isOver) -> while {
+        wire! -> window(0, 1)
+        relay(rules!, wire!, log!)
+        count! + 1 => count!
+    }
+    log! -> showEnd("WINDOW_UPDATE of 1 after 10,000 octets of content", count!)
+}
+
+# 5.1: the peer may have used the whole window of a stream before it learns that this side
+# has given the request up. Only what comes after that is a burden.
+afterReset isServer: Bool -> Unit uses Console {
+    createRules(isServer, 0) => rules!
+    newLog(true) => log!
+    settle(rules!, isServer, log!)
+    newWire() => wire!
+    beginMany(rules!, isServer, wire!, log!, 2)
+    log! -> find(1) => id
+    giveUp(rules!, id, 8)
+    collect(rules!, log!)
+    0 => count!
+    count! < 100_000 and not (rules! -> isOver) -> while {
+        wire! -> data(1, 10, false)
+        relay(rules!, wire!, log!)
+        count! + 1 => count!
+        count! == 26_214 -> if {
+            wire! -> data(3, 5, true)
+            relay(rules!, wire!, log!)
+            false => log!.isQuiet
+            readAll(rules!, log!, 3)
+            true => log!.isQuiet
+        }
+    }
+    isServer -> if { "request" } else { "response" } => what
+    log! -> showEnd("the rest of a $what that was given up, in frames of 10 octets", count!)
+}
+
+# 6.1 and 6.9.1: padding counts for the windows. The credit for it comes also when the peer
+# sends no content.
+paddingOnly isServer: Bool -> Unit uses Console {
+    createRules(isServer, 0) => rules!
+    newLog(true) => log!
+    settle(rules!, isServer, log!)
+    newWire() => wire!
+    beginMany(rules!, isServer, wire!, log!, 1)
+    false => log!.isQuiet
+    0 => index!
+    index! < 1_024 -> while {
+        wire! -> padding(1, 256)
+        index! + 1 => index!
+    }
+    relay(rules!, wire!, log!)
+    wire! -> data(1, 10, true)
+    relay(rules!, wire!, log!)
+    readAll(rules!, log!, 1)
+    log! -> show(isServer -> if { "a request with a window of padding" } else { "a response with a window of padding" })
+}
+
+# A program without room asks for nothing with a read of 0 octets, and gets everything when
+# it reads later.
+readNothing: -> Unit uses Console {
+    createRules(true, 0) => rules!
+    newLog(false) => log!
+    settle(rules!, true, log!)
+    newWire() => wire!
+    wire! -> post(1)
+    wire! -> data(1, 300, true)
+    relay(rules!, wire!, log!)
+    log! -> find(1) => id
+    [UInt8; ~] => output!
+    rules! -> read(id, output!, 0) -> when {
+        Data(count) { log! -> named(" data-", UInt64(count)) }
+        else { log! -> word(" ?") }
+    }
+    relay(rules!, wire!, log!)
+    readAll(rules!, log!, 1)
+    log! -> show("a read of 0 octets")
+}
+
+# A client with the usual options can hold a whole window for each of its requests, so one
+# response that the program does not read delays no other one.
+clientWindows: -> Unit uses Console {
+    client.options("peer.test") => options
+    options.limits.connectionWindow == options.limits.maxStreams * options.limits.streamWindow
+        -> if { "one window for each stream" } else { "the streams share a window" } => answer
+    "the window of a client: $answer" -> println
+}
+
+# A peer only learns the size of a section, in which each field counts 32 octets at least.
+# So as many fields as fit into the size have to be allowed.
+usualFields: -> Unit uses Console {
+    client.options("peer.test") => options
+    server.options() => others
+    options.fields.maxFieldCount * 32 >= options.fields.maxSectionBytes
+        -> if { "all that fit" } else { "fewer than fit" } => first
+    others.fields.maxFieldCount * 32 >= others.fields.maxSectionBytes
+        -> if { "all that fit" } else { "fewer than fit" } => second
+    "the fields that are allowed: $first for a client, $second for a server" -> println
+}
+
+main {
+    heldRequests()
+    strays()
+    earlyReply()
+    interimSizes()
+    readOnce(false)
+    readOnce(true)
+    beforeError()
+    neverLeft()
+    cancelCodes()
+    manyCancelled()
+    pingAnswers()
+    earlyRequests()
+    refusals(false, "requests above the limit without an acknowledgment")
+    refusals(true, "requests above the limit")
+    tableBomb()
+    smallWindows()
+    headContent()
+    busyClient(10)
+    busyClient(1_000)
+    busyStream(10)
+    busyStream(1_000)
+    pingFlood()
+    floods(false)
+    floods(true)
+    lateProgram()
+    lateContent()
+    messagesInTurn(false)
+    messagesInTurn(true)
+    silentOne(false)
+    silentOne(true)
+    fullWindow(false)
+    fullWindow(true)
+    contentInTurn(false)
+    contentInTurn(true)
+    shutStream()
+    openRequest()
+    sharedWindow(20_000, "100 responses that share a window")
+    sharedWindow(0, "100 responses that the client does not take")
+    besideWork(false)
+    besideWork(true)
+    givenBack(false, 65_535, 1)
+    givenBack(false, 1, 1)
+    givenBack(false, 65_535, 50)
+    givenBack(true, 65_535, 1)
+    givenBack(true, 1, 1)
+    givenBack(true, 65_535, 50)
+    creditWithoutContent()
+    afterReset(false)
+    afterReset(true)
+    paddingOnly(false)
+    paddingOnly(true)
+    readNothing()
+    clientWindows()
+    usualFields()
+}

@@ -1,0 +1,179 @@
+namespace std.net.http.http2.frame
+
+import std.net.http.http2.frame as model
+
+# HTTP/2 frames (RFC 9113 sections 4 and 6). All lengths are in octets. The
+# receiver advertises the default 16,384 byte frame size. A writer using at
+# most that size fits every legal SETTINGS_MAX_FRAME_SIZE.
+public struct Header {
+    public length: Int
+    public kind: UInt8
+    public flags: UInt8
+    public id: Int
+}
+
+public struct Payload {
+    public start: Int
+    public end: Int
+}
+
+public enum Error {
+    # FRAME_SIZE_ERROR
+    Size
+    # PROTOCOL_ERROR
+    Padding
+}
+
+public preface: -> Text => "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+# The error codes of RFC 9113 section 7 that this side uses. Those with the same
+# meaning have the names of `std.net.http.http3.frame`.
+public noError: -> UInt64 => 0
+
+public protocolError: -> UInt64 => 1
+
+public internalError: -> UInt64 => 2
+
+public flowControlError: -> UInt64 => 3
+
+# A frame came for a stream that its sender has ended.
+public streamClosed: -> UInt64 => 5
+
+public frameSizeError: -> UInt64 => 6
+
+# The server has not processed the request, so it can be repeated.
+public requestRejected: -> UInt64 => 7
+
+public requestCancelled: -> UInt64 => 8
+
+public compressionError: -> UInt64 => 9
+
+# The connection behind a tunnel has failed.
+public connectError: -> UInt64 => 10
+
+public excessiveLoad: -> UInt64 => 11
+
+# The reserved bit of a stream identifier is ignored on receipt.
+public readId bytes: [UInt8], at: Int -> Int {
+    Int(bytes[at] % 128) * 16_777_216 + Int(bytes[at + 1]) * 65_536 + Int(bytes[at + 2]) * 256 + Int(bytes[at + 3])
+}
+
+public readWord bytes: [UInt8], at: Int -> UInt32 {
+    UInt32(bytes[at]) * 16_777_216 + UInt32(bytes[at + 1]) * 65_536 + UInt32(bytes[at + 2]) * 256 + UInt32(bytes[at + 3])
+}
+
+# The nine octets from `at` on.
+public header bytes: [UInt8], at: Int -> Result<Header, Error> {
+    at >= 0 and at <= (bytes -> len) - 9
+        -> unless { Result<Header, Error>.Err(model.Error.Size) -> return }
+    Int(bytes[at]) * 65_536 + Int(bytes[at + 1]) * 256 + Int(bytes[at + 2]) => length
+    length <= 16_384 -> unless { Result<Header, Error>.Err(model.Error.Size) -> return }
+    Result<Header, Error>.Ok(Header {
+        length: length
+        kind: bytes[at + 3]
+        flags: bytes[at + 4]
+        id: readId(bytes, at + 5)
+    })
+}
+
+impl Header {
+    public has: self, bit: UInt8 -> Bool => bit > 0 and (self.flags / bit) % 2 == 1
+
+    # The frame with this header begins at `at`, and `bytes` holds all of it. Padding
+    # is flow controlled, but is never part of message content. The old priority fields
+    # have no meaning (RFC 9113 section 5.3.2).
+    public payload: self, bytes: [UInt8], at: Int -> Result<Payload, Error> {
+        at >= 0 and self.length >= 0 and at + 9 + self.length <= (bytes -> len)
+            -> unless { Result<Payload, Error>.Err(model.Error.Size) -> return }
+        (self.kind == 0 or self.kind == 1) and (self -> has(8)) => isPadded
+        isPadded -> if { at + 10 } else { at + 9 } => start!
+        self.kind == 1 and (self -> has(32)) -> if { start! + 5 => start! }
+        at + 9 + self.length => end
+        start! <= end -> unless { Result<Payload, Error>.Err(model.Error.Size) -> return }
+        isPadded -> if { Int(bytes[at + 9]) } else { 0 } => padding
+        padding <= end - start! -> unless { Result<Payload, Error>.Err(model.Error.Padding) -> return }
+        Result<Payload, Error>.Ok(Payload { start: start!, end: end - padding })
+    }
+}
+
+impl [UInt8; ~] {
+    public appendWord: mut self, word: UInt32 -> Unit {
+        self -> push(UInt8(word / 16_777_216))
+        self -> push(UInt8(word / 65_536 % 256))
+        self -> push(UInt8(word / 256 % 256))
+        self -> push(UInt8(word % 256))
+    }
+
+    public appendHeader: mut self, length: Int, kind: UInt8, flags: UInt8, id: Int -> Unit {
+        self -> push(UInt8(length / 65_536))
+        self -> push(UInt8(length / 256 % 256))
+        self -> push(UInt8(length % 256))
+        self -> push(kind)
+        self -> push(flags)
+        self -> appendWord(UInt32(id))
+    }
+
+    public appendRange: mut self, bytes: [UInt8], start: Int, end: Int -> Unit {
+        start => at!
+        at! < end -> while {
+            self -> push(bytes[at!])
+            at! + 1 => at!
+        }
+    }
+
+    setting: mut self, identifier: UInt8, value: UInt32 -> Unit {
+        self -> push(0)
+        self -> push(identifier)
+        self -> appendWord(value)
+    }
+
+    # The preface of a client and the first SETTINGS frame. Only a server limits the
+    # number of streams, because a client accepts no pushed ones.
+    public appendStart: mut self, server: Bool, streams: Int, window: Int, bytes: Int -> Unit {
+        server -> unless {
+            preface() => prefix
+            UIntSize(0) => index!
+            index! < (prefix -> len) -> while {
+                self -> push(prefix -> byte(index!))
+                index! + 1 => index!
+            }
+        }
+        self -> appendHeader(18, 4, 0, 0)
+        server -> if { self -> setting(3, UInt32(streams)) } else { self -> setting(2, 0) }
+        self -> setting(4, UInt32(window))
+        self -> setting(6, UInt32(bytes))
+    }
+
+    # A field block cannot be interleaved with frames of any other stream.
+    public appendFields: mut self, id: Int, bytes: [UInt8], last: Bool -> Unit {
+        0 => at!
+        true => more!
+        more! -> while {
+            Int(bytes -> len) - at! => left
+            left > 16_384 -> if { 16_384 } else { left } => count
+            last and at! == 0 -> if { UInt8(1) } else { UInt8(0) } => flags!
+            left > count => more!
+            more! -> unless { flags! + 4 => flags! }
+            at! == 0 -> if { UInt8(1) } else { UInt8(9) } => kind
+            self -> appendHeader(count, kind, flags!, id)
+            self -> appendRange(bytes, at!, at! + count)
+            at! + count => at!
+        }
+    }
+
+    public appendWindow: mut self, id: Int, credit: Int -> Unit {
+        self -> appendHeader(4, 8, 0, id)
+        self -> appendWord(UInt32(credit))
+    }
+
+    public appendReset: mut self, id: Int, code: UInt32 -> Unit {
+        self -> appendHeader(4, 3, 0, id)
+        self -> appendWord(code)
+    }
+
+    public appendGoAway: mut self, id: Int, code: UInt32 -> Unit {
+        self -> appendHeader(8, 7, 0, 0)
+        self -> appendWord(UInt32(id))
+        self -> appendWord(code)
+    }
+}

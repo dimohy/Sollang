@@ -1,0 +1,876 @@
+import std.crypto.p256 as p256
+import std.io.async as asyncio
+import std.net as net
+import std.net.http as http
+import std.net.http.body as body
+import std.net.http.client as client
+import std.net.http.http2 as http2
+import std.net.http.http2.connection as connection
+import std.net.http.http3.message as message
+import std.net.http.negotiated_server as negotiated
+import std.net.http.response as response
+import std.net.http.secure_server as secure
+import std.net.socket as socket
+import std.net.tls.auth as auth
+import std.net.tls.hello as hello
+import std.net.tls.server as identity
+import std.net.tls.stream as tls
+import std.time as time
+import sys.file
+import sys.runtime as runtime
+import sys.text as text
+
+# A server that gives the same answers over HTTP/1.1 and HTTP/2 on one port. `single` and
+# `multiplexed` are the loops of one connection, and `answer` is what both share. run.py
+# writes case.bin with the numbers of `Case`, key.bin and chain.bin.
+
+struct Case {
+    port: Int
+    # The program ends when something connects to this port.
+    stopPort: Int
+    # 0: serves its connections one after the other. 1: serves them with `workers` workers.
+    # 2: shuts down when every connection has a response that is not complete. 3: gives
+    # the streams of its own TLS listener to `secure.ConnectionOptions`, or those with the
+    # protocol `other-2` to `http2.Options`. 4: serves with `workers` workers, as
+    # docs/SPEC.md prints it, until `drainMillis` is over.
+    mode: Int
+    # Whether a client without ALPN is refused.
+    requires: Bool
+    # The time for each step of a connection, and for the shutdown.
+    waitMillis: Int
+    drainMillis: Int
+    # The number of connections until the end, or 0.
+    connections: Int
+    workers: Int
+    # The requests that a client of HTTP/2 may have at the same time.
+    streams: Int
+}
+
+struct Rules {
+    limits: http.Limits
+    responses: response.ResponsePolicy
+    bodies: body.BodyPolicy
+    case: Case
+}
+
+struct Site {
+    service: negotiated.Server
+    stop: socket.TcpListener
+    rules: Rules
+}
+
+# What the program says to a request, whatever has carried it.
+struct Answer {
+    status: Int
+    content: [UInt8; ~]
+}
+
+contentLimit: -> Int => 4_194_304
+
+say line: Text -> Unit uses Console {
+    line -> println
+    # run.py reads the lines while the server runs.
+    runtime.flushStandardOutput()
+}
+
+sayTls label: Text, error: tls.Error -> Unit uses Console {
+    error -> when {
+        InvalidOptions { say("$label=invalid-options") }
+        Socket(_) { say("$label=socket") }
+        Local(alert) { say("$label=local $alert") }
+        Peer(alert) { say("$label=peer $alert") }
+        Truncated { say("$label=truncated") }
+        Closed { say("$label=closed") }
+        TimedOut { say("$label=timed-out") }
+        Cancelled { say("$label=cancelled") }
+        Deadline(_) { say("$label=deadline") }
+    }
+}
+
+sayError label: Text, error: secure.Error -> Unit uses Console {
+    error -> when {
+        Http(_) { say("$label=http") }
+        Socket(_) { say("$label=socket") }
+        Tls(cause) { sayTls(label, cause) }
+        PeerClosed { say("$label=peer-closed") }
+        InvalidOptions { say("$label=invalid-options") }
+        TimedOut { say("$label=timed-out") }
+        else { say("$label=other") }
+    }
+}
+
+sayEnding label: Text, ending: connection.Ending -> Unit uses Console {
+    ending -> when {
+        Finished { say("$label=finished") }
+        Peer(code) { say("$label=peer $code") }
+        Local(code) { say("$label=local $code") }
+        Stalled { say("$label=stalled") }
+        Transport(error) { sayTls(label, error) }
+    }
+}
+
+# ---- Files
+
+integerAt bytes: [UInt8], at: Int -> Int {
+    Int(bytes[at]) + Int(bytes[at + 1]) * 256 + Int(bytes[at + 2]) * 65_536 + Int(bytes[at + 3]) * 16_777_216
+}
+
+# Returns at most `limit` leading bytes, or nothing when the file is unreadable.
+load path: Text, limit: Int -> [UInt8; ~] uses File {
+    [UInt8; ~] => bytes!
+    0 => index!
+    index! < limit -> while {
+        bytes! -> push(0)
+        index! + 1 => index!
+    }
+    path -> file.openRead -> when {
+        Ok(source) => source -> readIntoAt(bytes!, 0) -> when {
+            Ok(count) { part(bytes!, 0, Int(count)) }
+            Err(_) { [UInt8; ~] }
+        }
+        Err(_) { [UInt8; ~] }
+    }
+}
+
+part bytes: [UInt8], start: Int, end: Int -> [UInt8; ~] {
+    [UInt8; ~] => output!
+    start => index!
+    index! < end -> while {
+        output! -> push(bytes[index!])
+        index! + 1 => index!
+    }
+    output!
+}
+
+loadChain: -> [auth.CertificateEntry; ~] uses File {
+    load("chain.bin", 65_536) => bytes
+    [auth.CertificateEntry; ~] => entries!
+    0 => offset!
+    offset! + 4 <= (bytes -> len) -> while {
+        integerAt(bytes, offset!) => size
+        entries! -> push(auth.CertificateEntry {
+            der: part(bytes, offset! + 4, offset! + 4 + size)
+            extensions: [hello.Extension; ~]
+        })
+        offset! + 4 + size => offset!
+    }
+    entries!
+}
+
+loadIdentity: -> Result<identity.Identity, Text> uses File {
+    load("key.bin", 64) => bytes
+    p256.preparePrivateKey(bytes) -> when {
+        Ok(value) { value }
+        Err(_) { Result<identity.Identity, Text>.Err("key") -> return }
+    } => scalar
+    identity.identity(loadChain(), identity.SigningKey.P256(scalar)) -> when {
+        Ok(value) { Result<identity.Identity, Text>.Ok(value) }
+        Err(_) { Result<identity.Identity, Text>.Err("identity") }
+    }
+}
+
+# ---- Time
+
+after millis: Int -> Result<time.Deadline, secure.Error> uses Clock {
+    time.milliseconds(Long(millis)) -> when {
+        Ok(delay) { time.monotonicClock() -> deadlineAfter(delay) }
+        Err(error) { Result<time.Deadline, time.Error>.Err(error) }
+    } -> when {
+        Ok(value) { Result<time.Deadline, secure.Error>.Ok(value) }
+        Err(error) { Result<time.Deadline, secure.Error>.Err(secure.Error.Deadline(error)) }
+    }
+}
+
+controlAfter millis: Int -> Result<client.IoControl, secure.Error> uses Clock {
+    after(millis)? => deadline
+    Result<client.IoControl, secure.Error>.Ok(client.IoControl {
+        deadline: deadline
+        cancellation: asyncio.Cancellation { requested: false }
+    })
+}
+
+# The same for `next` of HTTP/2.
+tlsControlAfter millis: Int -> Result<tls.Control, secure.Error> uses Clock {
+    after(millis)? => deadline
+    Result<tls.Control, secure.Error>.Ok(tls.Control {
+        deadline: deadline
+        cancellation: asyncio.Cancellation { requested: false }
+    })
+}
+
+# ---- Answers for both versions
+
+pattern start: Int, end: Int -> [UInt8; ~] {
+    [UInt8; ~] => bytes!
+    bytes! -> reserve(end - start)
+    start => index!
+    index! < end -> while {
+        bytes! -> push(UInt8((index! * 7 + index! / 251) % 256))
+        index! + 1 => index!
+    }
+    bytes!
+}
+
+octets value: Text -> [UInt8; ~] {
+    [UInt8; ~] => bytes!
+    UIntSize(0) => index!
+    index! < (value -> len) -> while {
+        bytes! -> push(value -> byte(index!))
+        index! + 1 => index!
+    }
+    bytes!
+}
+
+# The number after `/bytes/`, or -1 for another target.
+sizeOf target: Text -> Int {
+    "/bytes/" => prefix
+    prefix -> len => start
+    (target -> len) > start and (target -> len) <= start + 7
+        -> unless { -1 -> return }
+    target -> text.startsWith(prefix) -> unless { -1 -> return }
+    0 => value!
+    start => index!
+    index! < (target -> len) -> while {
+        target -> byte(index!) => digit
+        digit >= '0' and digit <= '9' -> unless { -1 -> return }
+        value! * 10 + Int(digit - '0') => value!
+        index! + 1 => index!
+    }
+    value!
+}
+
+answer method: Text, target: Text, version: Text, content: move [UInt8; ~] -> Answer {
+    (content -> len) > contentLimit() -> if { Answer { status: 413, content: [UInt8; ~] } -> return }
+    method == "POST" and target == "/echo"
+        -> if { Answer { status: 200, content: content } -> return }
+    method == "GET" -> unless { Answer { status: 404, content: [UInt8; ~] } -> return }
+    target == "/version" -> if { Answer { status: 200, content: octets(version) } -> return }
+    target -> sizeOf => size
+    size >= 0 -> if { Answer { status: 200, content: pattern(0, size) } } else { Answer { status: 404, content: [UInt8; ~] } }
+}
+
+# ---- HTTP/1.1
+
+singleHead rules: ref Rules, method: Text, version: http.Version, status: Int, length: Int -> Result<response.ResponseHead, secure.Error> {
+    status -> when {
+        == 200 { "OK" }
+        == 404 { "Not Found" }
+        else { "Content Too Large" }
+    } => reason
+    response.ConnectionMode.Persistent => mode
+    rules.responses -> response(method, version, status, reason, UIntSize(length), mode) -> when {
+        Ok(value) { value }
+        Err(error) { Result<response.ResponseHead, secure.Error>.Err(secure.Error.Http(error)) -> return }
+    } => writer
+    writer -> finish -> when {
+        Ok(value) { Result<response.ResponseHead, secure.Error>.Ok(value) }
+        Err(error) { Result<response.ResponseHead, secure.Error>.Err(secure.Error.Http(error)) }
+    }
+}
+
+readContent rules: ref Rules, request: move secure.Request, content: mut [UInt8; ~] -> Result<secure.Request, secure.Error> uses Network, Clock {
+    request -> openBody(rules.bodies, 16_384)? => reader!
+    true => reading!
+    reading! -> while {
+        controlAfter(rules.case.waitMillis)? => control
+        reader! -> readInto(content, control)? => progress
+        not progress.complete => reading!
+    }
+    reader! -> finish
+}
+
+singleAnswer rules: ref Rules, arrived: move secure.Request -> Result<secure.ResponseOutcome, secure.Error> uses Network, Clock {
+    [UInt8; ~] => content!
+    readContent(rules, arrived, content!)? => request
+    request -> methodText => method
+    request -> targetText => target
+    answer(method, target, "HTTP/1.1", content!) => given
+    singleHead(rules, method, request -> version, given.status, given.content -> len)? => head
+    controlAfter(rules.case.waitMillis)? => control
+    request -> respond(head, given.content, control)
+}
+
+# Answers the requests of a connection one after the other.
+single rules: ref Rules, link: move secure.Connection -> Unit uses Network, Clock, Console {
+    0 => requests!
+    [secure.Connection; ~] => open!
+    open! -> push(link)
+    (open! -> len) > 0 -> while {
+        open! -> take(0) => current
+        controlAfter(rules.case.waitMillis) -> when {
+            Ok(value) { value }
+            Err(_) { return }
+        } => control
+        current -> readRequest(control) -> when {
+            Ok(value) { value }
+            Err(error) {
+                sayError("http/1.1 requests=$(requests!) end", error)
+                return
+            }
+        } => request
+        singleAnswer(rules, request) -> when {
+            Ok(value) { value }
+            Err(error) {
+                sayError("http/1.1 requests=$(requests!) broken", error)
+                return
+            }
+        } => outcome
+        requests! + 1 => requests!
+        outcome -> when {
+            Closed {}
+            Reusable(next) { open! -> push(next) }
+        }
+    }
+    say("http/1.1 requests=$(requests!) end=closed")
+}
+
+# ---- HTTP/2
+
+# A request whose content is on its way.
+struct Exchange {
+    request: http2.Request
+    content: [UInt8; ~]
+}
+
+multiplexedHead method: Text, status: Int, length: Int -> Result<message.ResponseHead, http.Error> {
+    message.response(method, status, Option<UInt64>.Some(UInt64(length)))? => writer
+    writer -> finish
+}
+
+struct Exchanges {
+    open: [Exchange; ~]
+    requests: Int
+}
+
+impl Exchanges {
+    # The place of a request, or -1.
+    find: self, id: http2.RequestId -> Int {
+        0 => index!
+        index! < (self.open -> len) -> while {
+            self.open[index!].request.id -> isSame(id) -> if { index! -> return }
+            index! + 1 => index!
+        }
+        -1
+    }
+
+    # Reads what has arrived, and answers when that is everything or too much.
+    advance: mut self, server: mut http2.Server, id: http2.RequestId -> Unit uses Clock {
+        self -> find(id) => place
+        place >= 0 -> unless { return }
+        self.open -> take(place) => current
+        current.request => request
+        current.content => content!
+        true => goesOn!
+        goesOn! and (content! -> len) <= contentLimit()
+            -> while {
+                server -> read(id, content!, 16_384) -> when {
+                    Data(_) {}
+                    Pending {
+                        self.open -> push(Exchange { request: request, content: content! })
+                        return
+                    }
+                    End { false => goesOn! }
+                    Closed { return }
+                }
+            }
+        request.head -> methodText => method
+        request.head -> targetText => target
+        answer(method, target, "HTTP/2", content!) => given
+        multiplexedHead(method, given.status, given.content -> len) -> when {
+            Ok(value) { value }
+            Err(_) { return }
+        } => head
+        server -> respond(id, head, given.content) => result
+        self.requests + 1 => self.requests
+    }
+
+    drop: mut self, id: http2.RequestId -> Unit {
+        self -> find(id) => place
+        place >= 0 -> if { self.open -> take(place) => former }
+    }
+}
+
+# Answers the requests of a connection as their content arrives.
+multiplexed rules: ref Rules, link: move http2.Server -> Unit uses Network, Clock, Console {
+    link => server!
+    [Exchange; ~] => none
+    Exchanges { open: none, requests: 0 } => exchanges!
+    true -> while {
+        tlsControlAfter(rules.case.waitMillis) -> when {
+            Ok(value) { value }
+            Err(_) { return }
+        } => control
+        server! -> next(control) -> when {
+            Ok(value) { value }
+            Err(error) {
+                # A client without a request for a while, as with HTTP/1.1.
+                sayTls("h2 requests=$(exchanges!.requests) end", error)
+                server! -> close
+                return
+            }
+        } => event
+        event -> when {
+            Request(request) {
+                request.id => id
+                [UInt8; ~] => content
+                exchanges!.open -> push(Exchange { request: request, content: content })
+                exchanges! -> advance(server!, id)
+            }
+            Readable(id) { exchanges! -> advance(server!, id) }
+            Cancelled(cancellation) { exchanges! -> drop(cancellation.id) }
+            Stopped(ending) {
+                sayEnding("h2 requests=$(exchanges!.requests) end", ending)
+                return
+            }
+            # `respond` takes everything at once.
+            Writable(_) {}
+            PingAck {}
+        }
+    }
+}
+
+# ---- One listener for both
+
+# docs/SPEC.md prints `talk`, `serve` and the lines with `parallel` in `serveUntil`, and
+# run.py compares them. `outcome` and `connection` have names because the SLG compiler
+# frees a value again that a `when` in an arm of another one has taken over, or the call
+# before a `when` whose arm returns.
+
+# The handshake, and then the loop for the version that the client has chosen.
+talk pending: move secure.Pending, service: ref negotiated.Server, rules: ref Rules -> Unit uses Network, Random, Clock, Console {
+    controlAfter(rules.case.waitMillis) -> when {
+        Ok(value) { value }
+        Err(_) { return }
+    } => control
+    service -> handshake(pending, control) => outcome
+    outcome -> when {
+        Ok(value) { value }
+        Err(error) {
+            sayError("refused", error)
+            return
+        }
+    } => connection
+    connection -> when {
+        Http1(link) { single(rules, link) }
+        Http2(link) { multiplexed(rules, link) }
+    }
+}
+
+# Serves one client after the other until `end`, and returns their number.
+serve worker: Int, service: ref negotiated.Server, rules: ref Rules, end: client.IoControl -> Int uses Network, Random, Clock, Console {
+    0 => served!
+    true -> while {
+        service -> accept(end) -> when {
+            Ok(value) { value }
+            # The time is over, or the listener has failed.
+            Err(_) { served! -> return }
+        } => pending
+        talk(pending, service, rules)
+        served! + 1 => served!
+    }
+    served!
+}
+
+isStopping site: ref Site -> Bool uses Network {
+    time.milliseconds(0) -> when {
+        Ok(value) { value }
+        Err(_) { true -> return }
+    } => now
+    site.stop -> poll(socket.PollMode.Read, Option<time.Duration>.Some(now)) -> when {
+        Ok(value) { value }
+        Err(_) { true }
+    }
+}
+
+# Waits for a connection for a short while, so that the program can also end.
+arrive site: ref Site -> Option<secure.Pending> uses Network, Clock, Console {
+    controlAfter(100) -> when {
+        Ok(value) { value }
+        Err(_) { Option<secure.Pending>.None -> return }
+    } => control
+    site.service -> accept(control) -> when {
+        Ok(pending) { Option<secure.Pending>.Some(pending) }
+        Err(error) {
+            error -> when {
+                TimedOut {}
+                else { sayError("accept", error) }
+            }
+            Option<secure.Pending>.None
+        }
+    }
+}
+
+# Serves connections one after the other and returns their number. Each worker does this.
+work worker: Int, site: ref Site -> Int uses Network, Random, Clock, Console {
+    0 => served!
+    site.rules.case.connections => count
+    (count == 0 or served! < count) and not isStopping(site)
+        -> while {
+            arrive(site) -> when {
+                Some(pending) {
+                    served! + 1 => served!
+                    talk(pending, site.service, site.rules)
+                }
+                None {}
+            }
+        }
+    served!
+}
+
+numbers count: Int -> [Int; ~] {
+    [Int; ~] => workers!
+    (workers! -> len) < count -> while { workers! -> push(workers! -> len) }
+    workers!
+}
+
+sayServed counts: [Int] -> Unit uses Console {
+    counts -> len => workers
+    0 => served!
+    0 => index!
+    index! < workers -> while {
+        served! + counts[index!] => served!
+        index! + 1 => index!
+    }
+    say("served=$(served!) workers=$workers")
+}
+
+# There are only as many connections at the same time as workers.
+workTogether site: ref Site, granted: Int -> Unit uses Network, Random, Clock, Console {
+    numbers(granted) => workers
+    workers -> parallel worker { worker -> work(site) } => served
+    sayServed(served)
+}
+
+serveUntil site: move Site, granted: Int -> Unit uses Network, Random, Clock, Console {
+    controlAfter(site.rules.case.drainMillis) -> when {
+        Ok(value) { value }
+        Err(_) { return }
+    } => end
+    site.service => service
+    site.rules => rules
+    numbers(granted) => workers
+    workers -> parallel worker { worker -> serve(service, rules, end) } => served
+    # No worker uses the server any more.
+    service -> close
+    sayServed(served)
+}
+
+# ---- A shutdown with open connections of both kinds
+
+# What a response still needs.
+struct LateSingle {
+    sender: secure.ResponseStream
+    rest: [UInt8; ~]
+}
+
+struct LateMultiplexed {
+    server: http2.Server
+    id: http2.RequestId
+    rest: [UInt8; ~]
+}
+
+enum Late {
+    Single(LateSingle)
+    Multiplexed(LateMultiplexed)
+}
+
+firstPart: -> Int => 1_000
+
+failure: -> secure.Error => secure.Error.InvalidOptions
+
+beginSingle rules: ref Rules, link: move secure.Connection -> Result<Late, secure.Error> uses Network, Clock {
+    controlAfter(rules.case.waitMillis)? => control
+    link -> readRequest(control)? => arrived
+    [UInt8; ~] => content!
+    readContent(rules, arrived, content!)? => request
+    request -> targetText -> sizeOf => size
+    size > firstPart() -> unless { Result<Late, secure.Error>.Err(failure()) -> return }
+    singleHead(rules, request -> methodText, request -> version, 200, size)? => head
+    request -> beginResponse(head, control)? => sender!
+    pattern(0, firstPart()) => first
+    sender! -> write(first, control)?
+    pattern(firstPart(), size) => rest
+    LateSingle { sender: sender!, rest: rest } => late
+    Result<Late, secure.Error>.Ok(Late.Single(late))
+}
+
+beginMultiplexed rules: ref Rules, link: move http2.Server -> Result<Late, secure.Error> uses Network, Clock {
+    link => server!
+    tlsControlAfter(rules.case.waitMillis)? => control
+    server! -> next(control) -> when {
+        Ok(event) => event -> when {
+            Request(request) { request }
+            else { Result<Late, secure.Error>.Err(failure()) -> return }
+        }
+        Err(error) { Result<Late, secure.Error>.Err(secure.Error.Tls(error)) -> return }
+    } => request
+    request.head -> targetText -> sizeOf => size
+    size > firstPart() -> unless { Result<Late, secure.Error>.Err(failure()) -> return }
+    multiplexedHead(request.head -> methodText, 200, size) -> when {
+        Ok(value) { value }
+        Err(error) { Result<Late, secure.Error>.Err(secure.Error.Http(error)) -> return }
+    } => head
+    server! -> begin(request.id, head) => begun
+    pattern(0, firstPart()) => first
+    server! -> write(request.id, first, 0) => taken
+    # Sends it without waiting for anything.
+    tlsControlAfter(0)? => now
+    server! -> next(now) => nothing
+    pattern(firstPart(), size) => rest
+    LateMultiplexed { server: server!, id: request.id, rest: rest } => late
+    Result<Late, secure.Error>.Ok(Late.Multiplexed(late))
+}
+
+begin site: ref Site, pending: move secure.Pending -> Result<Late, secure.Error> uses Network, Random, Clock {
+    controlAfter(site.rules.case.waitMillis)? => control
+    site.service -> handshake(pending, control)? => arrived
+    arrived -> when {
+        Http1(link) { beginSingle(site.rules, link) }
+        Http2(link) { beginMultiplexed(site.rules, link) }
+    }
+}
+
+finishMultiplexed late: move LateMultiplexed, deadline: time.Deadline -> Unit uses Network, Clock, Console {
+    late.server => server!
+    late.id => id
+    late.rest => rest
+    0 => sent!
+    false => isDone!
+    server! -> shutdown(deadline) => asked
+    true -> while {
+        isDone! -> unless {
+            server! -> write(id, rest, sent!) -> when {
+                Ok(count) { sent! + count => sent! }
+                Err(_) {}
+            }
+            sent! == (rest -> len) -> if {
+                server! -> finish(id) => ended
+                true => isDone!
+            }
+        }
+        tlsControlAfter(20_000) -> when {
+            Ok(value) { value }
+            Err(_) { return }
+        } => control
+        server! -> next(control) -> when {
+            Ok(event) => event -> when {
+                Stopped(ending) {
+                    sayEnding("h2 end", ending)
+                    return
+                }
+                else {}
+            }
+            Err(error) {
+                sayTls("h2 end", error)
+                return
+            }
+        }
+    }
+}
+
+shutDown site: move Site -> Unit uses Network, Random, Clock, Console {
+    [Late; ~] => open!
+    (open! -> len) < site.rules.case.connections and not isStopping(site)
+        -> while {
+            arrive(site) -> when {
+                Some(pending) => begin(site, pending) -> when {
+                    Ok(late) {
+                        open! -> push(late)
+                        say("open")
+                    }
+                    Err(error) { sayError("failed", error) }
+                }
+                None {}
+            }
+        }
+    after(site.rules.case.drainMillis) -> when {
+        Ok(value) { value }
+        Err(_) { return }
+    } => deadline
+    site.service => service
+    # Nobody can connect any more, and what is open goes on.
+    service -> shutdown(deadline) => drain
+    say("shutdown")
+    (open! -> len) > 0 -> while {
+        open! -> take(0) -> when {
+            Single(late) {
+                late.sender => sender
+                drain -> finish(sender, late.rest) -> when {
+                    Ok(_) { say("http/1.1 end=drained") }
+                    Err(error) { sayError("http/1.1 end", error) }
+                }
+            }
+            Multiplexed(late) { finishMultiplexed(late, deadline) }
+        }
+    }
+}
+
+# ---- The start
+
+readCase: -> Option<Case> uses File {
+    load("case.bin", 64) => bytes
+    (bytes -> len) == 36 -> unless { Option<Case>.None -> return }
+    Option<Case>.Some(Case {
+        port: integerAt(bytes, 0)
+        stopPort: integerAt(bytes, 4)
+        mode: integerAt(bytes, 8)
+        requires: integerAt(bytes, 12) == 1
+        waitMillis: integerAt(bytes, 16)
+        drainMillis: integerAt(bytes, 20)
+        connections: integerAt(bytes, 24)
+        workers: integerAt(bytes, 28)
+        streams: integerAt(bytes, 32)
+    })
+}
+
+address port: Int -> socket.ListenOptions => socket.ListenOptions {
+    endpoint: net.loopback(UInt16(port)) -> unified
+    backlog: 64
+    reuseAddress: false
+}
+
+makeRules value: Case -> Result<Rules, http.Error> {
+    http.limits(16_384, 8_192, 64, 256, 8_192)? => limits
+    response.ResponseLimits {
+        maxHeadBytes: 512
+        maxFieldCount: 8
+        maxFieldNameBytes: 64
+        maxFieldValueBytes: 256
+    } -> policy? => responses
+    body.BodyLimits {
+        maxEncodedBytes: contentLimit()
+        maxDecodedBytes: contentLimit()
+        maxChunkLineBytes: 64
+        maxTrailerBytes: 256
+        maxTrailerFields: 4
+    } -> policy? => bodies
+    Result<Rules, http.Error>.Ok(Rules {
+        limits: limits
+        responses: responses
+        bodies: bodies
+        case: value
+    })
+}
+
+start rules: move Rules, owner: move identity.Identity -> Result<Site, secure.Error> uses Network {
+    rules.case => value
+    negotiated.options(address(value.port), owner, rules.limits) => options!
+    value.requires -> if { identity.AlpnPolicy.Require => options!.alpn }
+    options!.http2 => multiplexed!
+    multiplexed!.limits => amounts!
+    value.streams => amounts!.maxStreams
+    amounts! => multiplexed!.limits
+    multiplexed! => options!.http2
+    options! -> listen? => service
+    address(value.stopPort) -> listen -> when {
+        Ok(stop) { Result<Site, secure.Error>.Ok(Site { service: service, stop: stop, rules: rules }) }
+        Err(error) { Result<Site, secure.Error>.Err(secure.Error.Socket(error)) }
+    }
+}
+
+# ---- Streams of another listener
+
+# Accepts a connection whose client may also choose the protocol `other`.
+arriveOther listener: ref socket.TcpListener, options: ref tls.ServerOptions, millis: Int -> Result<tls.Stream, secure.Error> uses Network, Random, Clock {
+    listener -> accept -> when {
+        Ok(value) { value }
+        Err(error) { Result<tls.Stream, secure.Error>.Err(secure.Error.Socket(error)) -> return }
+    } => transport
+    tlsControlAfter(millis)? => control
+    options -> accept(transport, control) -> when {
+        Ok(channel) { Result<tls.Stream, secure.Error>.Ok(channel) }
+        Err(error) { Result<tls.Stream, secure.Error>.Err(secure.Error.Tls(error)) }
+    }
+}
+
+giveToFirst rules: ref Rules, connections: ref secure.ConnectionOptions, channel: move tls.Stream -> Unit uses Network, Clock, Console {
+    connections -> accept(channel) => outcome
+    outcome -> when {
+        Ok(link) { single(rules, link) }
+        Err(error) { sayError("refused", error) }
+    }
+}
+
+giveToSecond rules: ref Rules, channel: move tls.Stream -> Unit uses Network, Clock, Console {
+    http2.options() -> accept(channel) => outcome
+    outcome -> when {
+        Ok(link) { multiplexed(rules, link) }
+        Err(error) { sayTls("refused by http2", error) }
+    }
+}
+
+takeOver rules: ref Rules, owner: move identity.Identity -> Unit uses Network, Random, Clock, Console {
+    rules.case => value
+    hello.protocols() => protocols!
+    protocols! -> add(octets("other")) => first
+    protocols! -> add(octets("other-2")) => second
+    protocols! -> add(octets("http/1.1")) => third
+    tls.serverOptions(owner, protocols!) => options!
+    identity.AlpnPolicy.AllowAbsent => options!.alpn
+    value.requires -> if { identity.AlpnPolicy.Require } else { identity.AlpnPolicy.AllowAbsent } => policy
+    secure.ConnectionOptions { requestLimits: rules.limits, alpn: policy } => connections
+    address(value.port) -> listen -> when {
+        Ok(listener) { listener }
+        Err(_) {
+            say("setup-error=socket")
+            return
+        }
+    } => listener
+    say("listening")
+    0 => served!
+    served! < value.connections -> while {
+        served! + 1 => served!
+        arriveOther(listener, options!, value.waitMillis) -> when {
+            Ok(channel) {
+                octets("other-2") => name
+                channel -> protocolIs(name) -> if { giveToSecond(rules, channel) } else { giveToFirst(rules, connections, channel) }
+            }
+            Err(error) { sayError("handshake", error) }
+        }
+    }
+}
+
+serveBoth rules: move Rules, owner: move identity.Identity -> Option<Site> uses Network, Console {
+    start(rules, owner) -> when {
+        Ok(site) {
+            say("listening")
+            Option<Site>.Some(site)
+        }
+        Err(error) {
+            sayError("setup-error", error)
+            Option<Site>.None
+        }
+    }
+}
+
+main {
+    readCase() -> when {
+        None { say("setup-error=case") }
+        Some(value) => loadIdentity() -> when {
+            Err(error) { say("setup-error=$error") }
+            Ok(owner) => makeRules(value) -> when {
+                Err(_) { say("setup-error=rules") }
+                Ok(rules) => value.mode == 3 -> if { takeOver(rules, owner) } else {
+                    serveBoth(rules, owner) -> when {
+                        None {}
+                        Some(site) => value.mode -> when {
+                            == 0 {
+                                work(0, site) => served
+                                say("served=$served")
+                            }
+                            == 1 {
+                                runtime.limitParallelWorkers(value.workers) => granted
+                                workTogether(site, granted)
+                            }
+                            == 4 {
+                                runtime.limitParallelWorkers(value.workers) => granted
+                                serveUntil(site, granted)
+                            }
+                            else { shutDown(site) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

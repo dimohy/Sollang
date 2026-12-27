@@ -1,0 +1,1428 @@
+import std.crypto.p256 as p256
+import std.crypto.x509 as x509
+import std.io.async as asyncio
+import std.net
+import std.net.http.http2 as http2
+import std.net.http.http2.client as client
+import std.net.http.http2.connection as connection
+import std.net.http.http2.core as core
+import std.net.http.http3.message as message
+import std.net.http.http3.qpack as qpack
+import std.net.socket as socket
+import std.net.tls.auth as auth
+import std.net.tls.hello as hello
+import std.net.tls.server as identity
+import std.net.tls.stream as tls
+import std.time as time
+import sys.file
+import sys.runtime as runtime
+import sys.text as text
+
+# A server whose answers depend on the path of a request, or a client that performs the
+# requests of jobs.txt. run.py writes case.bin with the numbers of `Case` and is the
+# other side, or starts this program for both.
+
+struct Case {
+    port: Int
+    isServer: Bool
+    # The connections that a server accepts one after the other.
+    connections: Int
+    # Milliseconds for everything, and for one call of `next` when that is not 0.
+    millis: Int
+    slice: Int
+    streams: Int
+    streamWindow: Int
+    connectionWindow: Int
+    streamSend: Int
+    connectionSend: Int
+    # The limits of a section. For 0 fields the usual number of the library holds.
+    octets: Int
+    fields: Int
+    interims: Int
+    stall: Int
+    # For both: 1 sends PING at the start, 8 is busy for 160 milliseconds after each
+    # event, 16 begins with a cancelled call of `next`, 32 calls `next` with a deadline in
+    # the past before each other call, 64 reads 4,000 octets once for each event and
+    # nothing after the end of the connection.
+    # For a client: 2 closes at once after the last job, 4 waits for the server to end
+    # the connection.
+    flags: Int
+}
+
+integerAt bytes: [UInt8], at: Int -> Int {
+    Int(bytes[at]) + Int(bytes[at + 1]) * 256 + Int(bytes[at + 2]) * 65_536 + Int(bytes[at + 3]) * 16_777_216
+}
+
+# Returns at most `limit` leading bytes, or nothing when the file is unreadable.
+load path: Text, limit: Int -> [UInt8; ~] uses File {
+    [UInt8; ~] => bytes!
+    0 => index!
+    index! < limit -> while {
+        bytes! -> push(0)
+        index! + 1 => index!
+    }
+    [UInt8; ~] => content!
+    path -> file.openRead -> when {
+        Ok(source) {
+            source -> readIntoAt(bytes!, 0) -> when {
+                Ok(count) {
+                    0 => at!
+                    at! < Int(count) -> while {
+                        content! -> push(bytes![at!])
+                        at! + 1 => at!
+                    }
+                }
+                Err(_) {}
+            }
+        }
+        Err(_) {}
+    }
+    content!
+}
+
+part bytes: [UInt8], start: Int, end: Int -> [UInt8; ~] {
+    [UInt8; ~] => output!
+    start => index!
+    index! < end -> while {
+        output! -> push(bytes[index!])
+        index! + 1 => index!
+    }
+    output!
+}
+
+loadChain: -> [auth.CertificateEntry; ~] uses File {
+    load("chain.bin", 65_536) => bytes
+    [auth.CertificateEntry; ~] => entries!
+    0 => offset!
+    offset! + 4 <= (bytes -> len) -> while {
+        integerAt(bytes, offset!) => size
+        [hello.Extension; ~] => extensions
+        entries! -> push(auth.CertificateEntry {
+            der: part(bytes, offset! + 4, offset! + 4 + size)
+            extensions: extensions
+        })
+        offset! + 4 + size => offset!
+    }
+    entries!
+}
+
+loadIdentity: -> Result<identity.Identity, Text> uses File {
+    load("key.bin", 64) => bytes
+    p256.preparePrivateKey(bytes) -> when {
+        Ok(value) { value }
+        Err(_) { Result<identity.Identity, Text>.Err("key") -> return }
+    } => scalar
+    identity.identity(loadChain(), identity.SigningKey.P256(scalar)) -> when {
+        Ok(value) { Result<identity.Identity, Text>.Ok(value) }
+        Err(_) { Result<identity.Identity, Text>.Err("identity") }
+    }
+}
+
+report label: Text, error: tls.Error -> Unit uses Console {
+    error -> when {
+        InvalidOptions { "$label=invalid-options" -> println }
+        Socket(cause) { "$label=socket" -> println }
+        Local(alert) { "$label=local $alert" -> println }
+        Peer(alert) { "$label=peer $alert" -> println }
+        Truncated { "$label=truncated" -> println }
+        Closed { "$label=closed" -> println }
+        TimedOut { "$label=timed-out" -> println }
+        Cancelled { "$label=cancelled" -> println }
+        Deadline(cause) { "$label=deadline" -> println }
+    }
+}
+
+stopped ending: connection.Ending -> Unit uses Console {
+    ending -> when {
+        Finished { "stopped=finished" -> println }
+        Peer(code) { "stopped=peer $code" -> println }
+        Local(code) { "stopped=local $code" -> println }
+        Stalled { "stopped=stalled" -> println }
+        Transport(error) { report("stopped=transport", error) }
+    }
+}
+
+# ---- Time
+
+afterMillis millis: Int -> Result<time.Deadline, Text> uses Clock {
+    time.milliseconds(Long(millis)) -> when {
+        Ok(delay) { time.monotonicClock() -> deadlineAfter(delay) }
+        Err(error) { Result<time.Deadline, time.Error>.Err(error) }
+    } -> when {
+        Ok(value) { Result<time.Deadline, Text>.Ok(value) }
+        Err(_) { Result<time.Deadline, Text>.Err("deadline") }
+    }
+}
+
+controlOf deadline: time.Deadline, isCancelled: Bool -> tls.Control => tls.Control {
+    deadline: deadline
+    cancellation: asyncio.Cancellation { requested: isCancelled }
+}
+
+isOver deadline: time.Deadline -> Bool uses Clock {
+    deadline -> isDue(time.monotonicClock() -> now) -> when {
+        Ok(value) { value }
+        Err(_) { true }
+    }
+}
+
+# A program that is busy with something else.
+pause millis: Int -> Unit uses Clock {
+    afterMillis(millis) -> when {
+        Ok(value) { value }
+        Err(_) { return }
+    } => end
+    isOver(end) => isDone!
+    not isDone! -> while { isOver(end) => isDone! }
+}
+
+# Decides how long each call of `next` may take.
+struct Pace {
+    end: time.Deadline
+    slice: Int
+    flags: Int
+    calls: Int
+}
+
+impl Pace {
+    has: self, flag: Int -> Bool => (self.flags / flag) % 2 == 1
+
+    next: mut self -> tls.Control uses Clock {
+        self.calls + 1 => self.calls
+        self.calls == 1 and (self -> has(16)) => isCancelled
+        self -> has(32) and self.calls % 2 == 1
+            -> if { 0 } else { self.slice > 0 -> if { self.slice } else { 60_000 } } => millis
+        afterMillis(millis) -> when {
+            Ok(value) { value }
+            Err(_) { self.end }
+        } => deadline
+        # A slice that is longer than the rest does not matter.
+        controlOf(self.slice == 0 and millis > 0 -> if { self.end } else { deadline }, isCancelled)
+    }
+
+    # What the program does with an event.
+    work: self -> Unit uses Clock {
+        self -> has(8) -> if { pause(160) }
+    }
+
+    # Whether the program goes on after an error of `next`.
+    goesOn: self, error: tls.Error -> Bool uses Clock, Console {
+        error -> when {
+            TimedOut {
+                isOver(self.end) -> if {
+                    "timeout" -> println
+                    false -> return
+                }
+                true
+            }
+            Cancelled {
+                "cancelled" -> println
+                true
+            }
+            else {
+                report("error", error)
+                false
+            }
+        }
+    }
+}
+
+# ---- Content and heads
+
+pattern index: Int -> UInt8 => UInt8((index * 7 + index / 251) % 256)
+
+patternPart start: Int, end: Int -> [UInt8; ~] {
+    [UInt8; ~] => bytes!
+    bytes! -> reserve(end - start)
+    start => index!
+    index! < end -> while {
+        bytes! -> push(pattern(index!))
+        index! + 1 => index!
+    }
+    bytes!
+}
+
+isPattern bytes: [UInt8], start: Int -> Bool {
+    0 => index!
+    index! < (bytes -> len) -> while {
+        bytes[index!] == pattern(start + index!) -> unless { false -> return }
+        index! + 1 => index!
+    }
+    true
+}
+
+addText output: mut [UInt8; ~], value: Text -> Unit {
+    UIntSize(0) => index!
+    index! < (value -> len) -> while {
+        output -> push(value -> byte(index!))
+        index! + 1 => index!
+    }
+}
+
+addNumber output: mut [UInt8; ~], value: Int -> Unit {
+    value >= 10 -> if { addNumber(output, value / 10) }
+    output -> push(UInt8(48 + value % 10))
+}
+
+# The number after a prefix, or -1.
+numberAfter path: Text, prefix: Text -> Int {
+    path -> text.startsWith(prefix) -> unless { -1 -> return }
+    0 => value!
+    prefix -> len => index!
+    index! < (path -> len) -> while {
+        value! * 10 + Int(path -> byte(index!)) - 48 => value!
+        index! + 1 => index!
+    }
+    value!
+}
+
+lengthOf length: Int -> Option<UInt64> => length >= 0 -> if { Option<UInt64>.Some(UInt64(length)) } else { Option<UInt64>.None }
+
+addLarge writer: mut message.ResponseWriter, size: Int -> Unit {
+    letters(size) => octets
+    octets -> file.borrowBytes => source
+    source -> slice(0, source -> len) => value
+    writer -> field("x-large", value) => added
+}
+
+letters size: Int -> [UInt8; ~] {
+    [UInt8; ~] => octets!
+    (octets! -> len) < size -> while { octets! -> push('v') }
+    octets!
+}
+
+replyHead method: Text, status: Int, length: Int, extra: Int -> Result<message.ResponseHead, Text> {
+    message.response(method, status, lengthOf(length)) -> when {
+        Ok(value) { value }
+        Err(_) { Result<message.ResponseHead, Text>.Err("head") -> return }
+    } => writer!
+    extra > 0 -> if { addLarge(writer!, extra) }
+    writer! -> field("X-Repeated", "a compressed header") => added
+    writer! -> finish -> when {
+        Ok(value) { Result<message.ResponseHead, Text>.Ok(value) }
+        Err(_) { Result<message.ResponseHead, Text>.Err("head") }
+    }
+}
+
+# ---- The server
+
+# What the server does for one request.
+enum Kind {
+    # Sends the pattern, with trailers when the size is not declared.
+    Send
+    # Sends back what it gets.
+    Echo
+    # Counts the content and answers with the result.
+    Count
+    # Counts it after the response.
+    Late
+    # Does nothing until `/release` or the end.
+    Hold
+}
+
+struct Work {
+    id: http2.RequestId
+    kind: Kind
+    size: Int
+    isDeclared: Bool
+    sent: Int
+    received: Int
+    isRight: Bool
+    # A trailer section has come.
+    hasTrailers: Bool
+    # What the client has not taken yet begins at `heldAt`.
+    held: [UInt8; ~]
+    heldAt: Int
+}
+
+work id: http2.RequestId, kind: Kind, size: Int, isDeclared: Bool -> Work => Work {
+    id: id
+    kind: kind
+    size: size
+    isDeclared: isDeclared
+    sent: 0
+    received: 0
+    isRight: true
+    hasTrailers: false
+    held: [UInt8; ~]
+    heldAt: 0
+}
+
+letterOf result: Result<Unit, http2.Refusal> -> UInt8 => result -> when {
+    Ok { UInt8('-') }
+    Err(refusal) { signOf(refusal) }
+}
+
+signOf refusal: http2.Refusal -> UInt8 => refusal -> when {
+    Closed { UInt8('C') }
+    OutOfOrder { UInt8('O') }
+    WrongLength { UInt8('W') }
+    HeadTooLarge { UInt8('H') }
+}
+
+struct Site {
+    works: [Work; ~]
+    readsOnce: Bool
+    requests: Int
+    cancelled: Int
+    # The first request that waits for the answer to PING.
+    pinging: [http2.RequestId; ~]
+}
+
+impl Site {
+    find: self, id: http2.RequestId -> Int {
+        0 => index!
+        index! < (self.works -> len) -> while {
+            self.works[index!].id -> isSame(id) -> if { index! -> return }
+            index! + 1 => index!
+        }
+        -1
+    }
+
+    takeOut: mut self, index: Int -> Work {
+        (self.works -> len) - 1 => last
+        index < last -> if { self.works -> exchange(index, last) }
+        self.works -> take(last)
+    }
+
+    say: self, name: Text, id: http2.RequestId, code: Int -> Unit uses Console {
+        "$name=$(id.number) $code" -> println
+    }
+
+    onCancelled: mut self, cancellation: http2.Cancellation -> Unit uses Console {
+        self.cancelled + 1 => self.cancelled
+        self -> find(cancellation.id) => index
+        index >= 0 -> if { self -> takeOut(index) => former }
+        # A flood of them is only counted.
+        self.cancelled <= 10 -> unless { return }
+        cancellation.id => id
+        cancellation.cause -> when {
+            Reset(code) { self -> say("reset", id, Int(code)) }
+            Malformed { self -> say("malformed", id, 0) }
+            Stalled { self -> say("stalled", id, 0) }
+            Disconnected { self -> say("disconnected", id, 0) }
+        }
+    }
+
+    answer: self, server: mut http2.Server, request: ref http2.Request, status: Int, extra: Int, content: [UInt8] -> Unit uses Clock, Console {
+        status == 204 or status == 304 -> if { -1 } else { content -> len } => length
+        replyHead(request.head -> methodText, status, length, extra) -> when {
+            Ok(value) { value }
+            Err(_) {
+                self -> say("no-head", request.id, status)
+                return
+            }
+        } => head
+        server -> respond(request.id, head, content) => result
+        letterOf(result) => letter
+        letter == '-' -> unless { self -> say("refused", request.id, Int(letter)) }
+    }
+
+    # Begins a response with the pattern or with what the client sends.
+    begin: mut self, server: mut http2.Server, request: ref http2.Request, kind: Kind, size: Int, isDeclared: Bool -> Unit uses Clock, Console {
+        replyHead(request.head -> methodText, 200, isDeclared
+            -> if { size } else { -1 }, 0) -> when {
+                Ok(value) { value }
+                Err(_) { return }
+            } => head
+        server -> begin(request.id, head) => result
+        # The content for HEAD is written as well, and the library drops it.
+        self.works -> push(work(request.id, kind, size, isDeclared))
+        self -> advance(server, request.id)
+    }
+
+    # Reads and writes for a request as far as it goes without waiting.
+    advance: mut self, server: mut http2.Server, id: http2.RequestId -> Unit uses Clock, Console {
+        self -> find(id) => index
+        index >= 0 -> unless { return }
+        self -> takeOut(index) => current!
+        current!.kind -> when {
+            Send { current! -> send(server) }
+            Echo { current! -> echo(server, self.readsOnce) }
+            Count { current! -> count(server, self.readsOnce) }
+            Late { current! -> count(server, self.readsOnce) }
+            Hold { false }
+        } => isDone
+        self.works -> push(current!)
+        isDone -> if { self -> takeOut((self.works -> len) - 1) => former }
+    }
+
+    # Lets all requests go on that were held.
+    release: mut self, server: mut http2.Server -> Unit uses Clock, Console {
+        [http2.RequestId; ~] => ids!
+        0 => index!
+        index! < (self.works -> len) -> while {
+            ids! -> push(self.works[index!].id)
+            index! + 1 => index!
+        }
+        0 => at!
+        at! < (ids! -> len) -> while {
+            self -> find(ids![at!]) => place
+            self -> takeOut(place) => current!
+            current!.kind -> when {
+                Hold { Kind.Count => current!.kind }
+                else {}
+            }
+            self.works -> push(current!)
+            self -> advance(server, ids![at!])
+            at! + 1 => at!
+        }
+    }
+
+    onRequest: mut self, server: mut http2.Server, request: move http2.Request, end: time.Deadline -> Unit uses Clock, Console {
+        self.requests + 1 => self.requests
+        request.head -> targetText => path
+        request.head -> methodText => method
+        request.id => id
+        [UInt8(83), 111, 108, 108, 97, 110, 103, 33] => small
+        [UInt8; ~] => nothing
+        method == "CONNECT" -> if {
+            self -> begin(server, request, Kind.Echo, 0, false)
+            return
+        }
+        numberAfter(path, "/bytes/") => bytes
+        bytes >= 0 -> if {
+            self -> begin(server, request, Kind.Send, bytes, true)
+            return
+        }
+        numberAfter(path, "/stream/") => streamed
+        streamed >= 0 -> if {
+            self -> begin(server, request, Kind.Send, streamed, false)
+            return
+        }
+        numberAfter(path, "/status/") => status
+        status >= 0 -> if {
+            self -> answer(server, request, status, 0, nothing)
+            return
+        }
+        numberAfter(path, "/large/") => large
+        large >= 0 -> if {
+            self -> answer(server, request, 200, large, small)
+            return
+        }
+        numberAfter(path, "/pause/") => busy
+        busy >= 0 -> if {
+            pause(busy)
+            self -> answer(server, request, 200, 0, small)
+            return
+        }
+        numberAfter(path, "/shutdown/") => leaving
+        leaving >= 0 -> if {
+            afterMillis(leaving) -> when {
+                Ok(deadline) { server -> shutdown(deadline) => asked }
+                Err(_) {}
+            }
+            self -> answer(server, request, 200, 0, small)
+            return
+        }
+        numberAfter(path, "/cancel/") => code
+        code >= 0 -> if {
+            giveUp(server, id, UInt64(code))
+            # A name does no harm after its request.
+            giveUp(server, id, UInt64(code))
+            return
+        }
+        path == "/echo" -> if {
+            self -> begin(server, request, Kind.Echo, 0, false)
+            return
+        }
+        path == "/count" -> if {
+            self.works -> push(work(id, Kind.Count, 0, false))
+            self -> advance(server, id)
+            return
+        }
+        path == "/hold" -> if {
+            self.works -> push(work(id, Kind.Hold, 0, false))
+            return
+        }
+        path == "/release" -> if { self -> release(server) }
+        path == "/keep" -> if {
+            server -> keepContent(id)
+            self -> answer(server, request, 200, 0, small)
+            self.works -> push(work(id, Kind.Late, 0, false))
+            self -> advance(server, id)
+            return
+        }
+        path == "/info" -> if {
+            replyHead(method, 103, -1, 0) -> when {
+                Ok(head) { server -> begin(id, head) => told }
+                Err(_) {}
+            }
+        }
+        path == "/ping" -> if {
+            server -> ping -> if { self.pinging -> push(id) }
+            # A second one has to wait for the answer to the first.
+            server -> ping -> if { "two pings" -> println }
+            self.works -> push(work(id, Kind.Hold, 0, false))
+            return
+        }
+        path == "/misuse" -> if {
+            self -> misuse(server, request)
+            return
+        }
+        self -> answer(server, request, path == "/missing"
+            -> if { 404 } else { 200 }, 0, small)
+    }
+
+    # Calls that the server refuses do not change the response.
+    misuse: self, server: mut http2.Server, request: ref http2.Request -> Unit uses Clock, Console {
+        request.id => id
+        [UInt8; ~] => signs!
+        replyHead("GET", 200, 8, 0) -> when {
+            Ok(value) { value }
+            Err(_) { return }
+        } => head
+        replyHead("GET", 200, 8, 70_000) -> when {
+            Ok(value) { value }
+            Err(_) { return }
+        } => large
+        patternPart(0, 9) => bytes
+        signs! -> push(written(server, id, bytes, 0))
+        signs! -> push(letterOf(server -> finish(id)))
+        signs! -> push(letterOf(server -> respond(id, head, bytes)))
+        signs! -> push(letterOf(server -> begin(id, large)))
+        signs! -> push(letterOf(server -> begin(id, head)))
+        signs! -> push(letterOf(server -> begin(id, head)))
+        signs! -> push(written(server, id, bytes, 0))
+        signs! -> push(written(server, id, patternPart(0, 3), 0))
+        signs! -> push(letterOf(server -> finish(id)))
+        signs! -> push(written(server, id, bytes, 9))
+        signs! -> push(written(server, id, patternPart(3, 8), 0))
+        signs! -> push(written(server, id, bytes, 8))
+        signs! -> push(letterOf(server -> finish(id)))
+        signs! -> push(letterOf(server -> finish(id)))
+        signs! -> push(written(server, id, bytes, 0))
+        http2.trailerSection() => trailers!
+        trailers! -> field("Content-Length", "3") -> when {
+            Ok { signs! -> push('?') }
+            Err(_) { signs! -> push('t') }
+        }
+        trailers! -> field("x bad", "3") -> when {
+            Ok { signs! -> push('?') }
+            Err(_) { signs! -> push('t') }
+        }
+        signs! -> file.borrowBytes => source
+        source -> slice(0, source -> len) => word
+        "misuse=$word" -> println
+    }
+
+    onPingAck: mut self, server: mut http2.Server -> Unit uses Clock, Console {
+        (self.pinging -> len) > 0 -> unless {
+            "ping" -> println
+            return
+        }
+        self.pinging -> take(0) => id
+        self -> find(id) => index
+        index >= 0 -> unless { return }
+        self -> takeOut(index) => former
+        [UInt8(83), 111, 108, 108, 97, 110, 103, 33] => small
+        replyHead("GET", 200, 8, 0) -> when {
+            Ok(head) { server -> respond(id, head, small) => result }
+            Err(_) {}
+        }
+    }
+}
+
+# A function of its own, because the C# compiler takes a call of a method with the name
+# `cancel` for the end of its receiver.
+giveUp server: mut http2.Server, id: http2.RequestId, code: UInt64 -> Unit {
+    server -> cancel(id, code)
+}
+
+written server: mut http2.Server, id: http2.RequestId, bytes: [UInt8], start: Int -> UInt8 => server -> write(id, bytes, start) -> when {
+    Ok(count) { UInt8(48 + count) }
+    Err(refusal) { signOf(refusal) }
+}
+
+# Each of these returns whether the program is done with the request.
+impl Work {
+    # Writes what is held. False when the client has not taken all of it.
+    flush: mut self, server: mut http2.Server -> Bool {
+        self.heldAt < (self.held -> len) -> unless { true -> return }
+        server -> write(self.id, self.held, self.heldAt) -> when {
+            Ok(count) {
+                self.heldAt + count => self.heldAt
+                self.sent + count => self.sent
+                self.heldAt == (self.held -> len)
+            }
+            Err(_) { false }
+        }
+    }
+
+    hold: mut self, bytes: move [UInt8; ~] -> Unit {
+        bytes => self.held
+        0 => self.heldAt
+    }
+
+    end: mut self, server: mut http2.Server, hasTrailers: Bool -> Bool uses Clock {
+        hasTrailers -> unless {
+            server -> finish(self.id) => result
+            true -> return
+        }
+        http2.trailerSection() => trailers!
+        trailers! -> field("X-Result", "complete") => added
+        server -> finishWith(self.id, trailers!) => ended
+        true
+    }
+
+    send: mut self, server: mut http2.Server -> Bool uses Clock {
+        true -> while {
+            self -> flush(server) -> unless { false -> return }
+            self.sent >= self.size -> if { self -> end(server, not self.isDeclared) -> return }
+            self -> hold(patternPart(self.sent, smaller(self.size, self.sent + 16_384)))
+        }
+        true
+    }
+
+    echo: mut self, server: mut http2.Server, readsOnce: Bool -> Bool uses Clock {
+        0 => reads!
+        true -> while {
+            self -> flush(server) -> unless { false -> return }
+            readsOnce and reads! > 0 -> if { false -> return }
+            reads! + 1 => reads!
+            [UInt8; ~] => bytes!
+            server -> read(self.id, bytes!, partOf(readsOnce)) -> when {
+                Data(count) {
+                    self.received + count => self.received
+                    self -> hold(bytes!)
+                }
+                Pending { false -> return }
+                End { self -> end(server, server -> trailers(self.id) -> hasSome) -> return }
+                Closed { true -> return }
+            }
+        }
+        true
+    }
+
+    count: mut self, server: mut http2.Server, readsOnce: Bool -> Bool uses Clock, Console {
+        0 => reads!
+        true -> while {
+            readsOnce and reads! > 0 -> if { false -> return }
+            reads! + 1 => reads!
+            [UInt8; ~] => bytes!
+            server -> read(self.id, bytes!, partOf(readsOnce)) -> when {
+                Data(count) {
+                    self.isRight and isPattern(bytes!, self.received) => self.isRight
+                    self.received + count => self.received
+                }
+                Pending { false -> return }
+                End {
+                    server -> trailers(self.id) -> hasSome => self.hasTrailers
+                    self -> tell(server)
+                    true -> return
+                }
+                Closed { true -> return }
+            }
+        }
+        true
+    }
+
+    tell: mut self, server: mut http2.Server -> Unit uses Clock, Console {
+        self.isRight -> if { "right" } else { "wrong" } => verdict
+        self.hasTrailers -> if { " trailers" } else { "" } => tail
+        self.kind -> when {
+            Late {
+                "late=$(self.received) $verdict$tail" -> println
+                return
+            }
+            else {}
+        }
+        [UInt8; ~] => answer!
+        addNumber(answer!, self.received)
+        addText(answer!, " ")
+        addText(answer!, verdict)
+        addText(answer!, tail)
+        replyHead("POST", 200, answer! -> len, 0) -> when {
+            Ok(head) { server -> respond(self.id, head, answer!) => result }
+            Err(_) {}
+        }
+    }
+}
+
+# How much a program reads at once.
+partOf readsOnce: Bool -> Int => readsOnce -> if { 4_000 } else { 16_384 }
+
+hasSome trailers: Option<message.Fields> -> Bool => trailers -> when {
+    Some(fields) { (fields -> count) > 0 }
+    None { false }
+}
+
+smaller left: Int, right: Int -> Int => left < right -> if { left } else { right }
+
+serve server: mut http2.Server, case: ref Case, end: time.Deadline -> Unit uses Network, Clock, Console {
+    Pace { end: end, slice: case.slice, flags: case.flags, calls: 0 } => pace!
+    [Work; ~] => works
+    [http2.RequestId; ~] => pinging
+    Site {
+        works: works
+        readsOnce: pace! -> has(64)
+        requests: 0
+        cancelled: 0
+        pinging: pinging
+    } => site!
+    pace! -> has(1) -> if { server -> ping => asked }
+    true => goesOn!
+    goesOn! -> while {
+        pace! -> next => control
+        server -> next(control) -> when {
+            Ok(event) => event -> when {
+                Request(request) { site! -> onRequest(server, request, end) }
+                Readable(id) { site! -> advance(server, id) }
+                Writable(id) { site! -> advance(server, id) }
+                Cancelled(cancellation) { site! -> onCancelled(cancellation) }
+                PingAck { site! -> onPingAck(server) }
+                Stopped(ending) {
+                    stopped(ending)
+                    false => goesOn!
+                }
+            }
+            Err(error) { pace! -> goesOn(error) => goesOn! }
+        }
+        runtime.flushStandardOutput()
+        pace! -> work
+    }
+    "requests=$(site!.requests) cancelled=$(site!.cancelled) open=$(server -> active)" -> println
+}
+
+runServer case: ref Case, end: time.Deadline -> Result<Unit, Text> uses Network, Random, Clock, Console, File {
+    socket.ListenOptions {
+        endpoint: net.loopback(UInt16(case.port)) -> unified
+        backlog: 4
+        reuseAddress: true
+    } -> listen -> when {
+        Ok(value) { value }
+        Err(_) { Result<Unit, Text>.Err("listen") -> return }
+    } => listener
+    http2.options() => options!
+    case -> limits(options!.limits) => options!.limits
+    case -> sections(options!.fields) => options!.fields
+    connection.duration(Long(case.stall)) => options!.stallTimeout
+    "listening" -> println
+    runtime.flushStandardOutput()
+    0 => count!
+    count! < case.connections -> while {
+        count! + 1 => count!
+        listener -> accept -> when {
+            Ok(value) { value }
+            Err(_) { Result<Unit, Text>.Err("accept") -> return }
+        } => transport
+        loadIdentity()? => proof
+        tls.serverOptions(proof, http2.protocols()) => secure
+        secure -> accept(transport, controlOf(end, false)) -> when {
+            Ok(channel) => options! -> accept(channel) -> when {
+                Ok(server) {
+                    server => link!
+                    serve(link!, case, end)
+                    link! -> close
+                }
+                Err(error) { report("http2-error", error) }
+            }
+            Err(error) { report("tls-error", error) }
+        }
+        runtime.flushStandardOutput()
+    }
+    Result<Unit, Text>.Ok
+}
+
+# ---- The client
+
+# How far a job is.
+enum Stage {
+    Waiting
+    Running
+    Over
+}
+
+# The first line of a request.
+struct Start {
+    method: Text
+    target: Text
+}
+
+struct Job {
+    size: Int
+    # Letters: u the length of the content is not declared, t trailers follow it, s all
+    # is given at once, l the response is read when nothing else is left, c the request
+    # is cancelled at once and r after the head of the response, q earlier jobs come
+    # first, w the content waits for the status 100, b a large head, a credentials, k a
+    # tunnel, m calls that are refused, p nothing is read in the first two seconds. The
+    # number has a bit for each.
+    flags: Int
+    # Whether the server sends the pattern.
+    isSample: Bool
+    stage: Stage
+    # Known since the request has begun.
+    id: Option<client.RequestId>
+    sent: Int
+    isSending: Bool
+    status: Int
+    interims: Int
+    received: Int
+    isRight: Bool
+    hasTrailers: Bool
+}
+
+impl Job {
+    has: self, flag: Text -> Bool => (self.flags / bitOf(flag -> byte(0))) % 2 == 1
+
+    isNamed: self, id: client.RequestId -> Bool => self.id -> when {
+        Some(own) { own -> isSame(id) }
+        None { false }
+    }
+
+    isRunning: self -> Bool => self.stage -> when {
+        Running { true }
+        else { false }
+    }
+
+    isOver: self -> Bool => self.stage -> when {
+        Over { true }
+        else { false }
+    }
+
+    isWaiting: self -> Bool => self.stage -> when {
+        Waiting { true }
+        else { false }
+    }
+}
+
+bitOf letter: UInt8 -> Int {
+    1 => bit!
+    UInt8('a') => at!
+    at! < letter -> while {
+        bit! * 2 => bit!
+        at! + 1 => at!
+    }
+    bit!
+}
+
+struct Jobs {
+    starts: [Start; ~]
+    jobs: [Job; ~]
+    # Whether the jobs that read late may read now, and those that pause at first.
+    isLate: Bool
+    hasPaused: Bool
+    readsOnce: Bool
+    # Whether the client has refused a request with Busy.
+    isBusy: Bool
+}
+
+store jobs: mut [Job; ~], index: Int, job: Job -> Unit {
+    job => jobs[index]
+}
+
+refusalName refusal: client.Refusal -> Text => refusal -> when {
+    Closed { "closed" }
+    OutOfOrder { "order" }
+    WrongLength { "length" }
+    HeadTooLarge { "head" }
+    Busy { "busy" }
+    Leaving { "leaving" }
+    Unwanted { "unwanted" }
+}
+
+addLargeField writer: mut message.RequestWriter, size: Int -> Unit {
+    letters(size) => octets
+    octets -> file.borrowBytes => source
+    source -> slice(0, source -> len) => value
+    writer -> field("x-large", value) => added
+}
+
+headOf link: ref client.Client, start: ref Start, job: Job -> Result<message.RequestHead, Text> {
+    job -> has("k") -> if { link -> tunnel(start.target) } else {
+        link -> request(start.method, start.target, lengthOf(job -> has("u")
+            -> if { -1 } else { job.size }))
+    } -> when {
+        Ok(value) { value }
+        Err(_) { Result<message.RequestHead, Text>.Err("target") -> return }
+    } => writer!
+    writer! -> field("X-Repeated", "a compressed header") => added
+    job -> has("w") -> if { writer! -> field("expect", "100-continue") => expected }
+    job -> has("a") -> if {
+        writer! -> field("authorization", "Basic c2VjcmV0") => first
+        writer! -> field("cookie", "a=b; c=d") => second
+    }
+    job -> has("b") -> if { addLargeField(writer!, 40_000) }
+    writer! -> finish -> when {
+        Ok(value) { Result<message.RequestHead, Text>.Ok(value) }
+        Err(_) { Result<message.RequestHead, Text>.Err("head") }
+    }
+}
+
+impl Jobs {
+    find: self, id: client.RequestId -> Int {
+        0 => index!
+        index! < (self.jobs -> len) -> while {
+            self.jobs[index!] -> isNamed(id) -> if { index! -> return }
+            index! + 1 => index!
+        }
+        -1
+    }
+
+    # Ends a job and tells how.
+    finish: mut self, index: Int, how: Text, code: Int -> Unit uses Console {
+        self.jobs[index] => job!
+        job! -> isOver -> if { return }
+        Stage.Over => job!.stage
+        store(self.jobs, index, job!)
+        job!.isRight -> if { "right" } else { "wrong" } => verdict
+        job!.hasTrailers -> if { " trailers" } else { "" } => tail
+        code >= 0 -> if {
+            "$index $(job!.status) $(job!.interims) $(job!.received) $verdict$tail $how $code" -> println
+        } else { "$index $(job!.status) $(job!.interims) $(job!.received) $verdict$tail $how" -> println }
+    }
+
+    # Begins the jobs that can begin.
+    begin: mut self, link: mut client.Client -> Unit uses Clock, Console {
+        0 => index!
+        index! < (self.jobs -> len) and not self.isBusy
+            -> while {
+                self.jobs[index!] -> isWaiting -> if {
+                    self.jobs[index!] -> has("q") and (self -> hasEarlier(index!))
+                        -> if { return }
+                    self -> start(link, index!)
+                }
+                index! + 1 => index!
+            }
+    }
+
+    hasEarlier: self, index: Int -> Bool {
+        0 => at!
+        at! < index -> while {
+            self.jobs[at!] -> isOver -> unless { true -> return }
+            at! + 1 => at!
+        }
+        false
+    }
+
+    start: mut self, link: mut client.Client, index: Int -> Unit uses Clock, Console {
+        self.jobs[index] => job!
+        headOf(link, self.starts[index], job!) -> when {
+            Ok(value) { value }
+            Err(reason) {
+                self -> finish(index, reason, -1)
+                return
+            }
+        } => head
+        job! -> has("s") => isWhole
+        isWhole -> if {
+            patternPart(0, job!.size) => content
+            link -> send(head, content)
+        } else { link -> begin(head) } -> when {
+            Ok(value) { value }
+            Err(refusal) {
+                refusal -> when {
+                    Busy { true => self.isBusy }
+                    else { self -> finish(index, refusalName(refusal), -1) }
+                }
+                return
+            }
+        } => id
+        Option<client.RequestId>.Some(id) => job!.id
+        Stage.Running => job!.stage
+        isWhole -> if { job!.size => job!.sent }
+        not isWhole => job!.isSending
+        job! -> has("m") -> if { misuse(link, id) }
+        store(self.jobs, index, job!)
+        job! -> has("c") -> if {
+            link -> cancel(id, 8)
+            self -> finish(index, "given-up", -1)
+            return
+        }
+        self -> feed(link, index)
+    }
+
+    # Sends as much content as there is room for.
+    feed: mut self, link: mut client.Client, index: Int -> Unit uses Clock, Console {
+        self.jobs[index] => job!
+        job!.isSending and (job! -> isRunning) -> unless { return }
+        job!.id -> when {
+            Some(value) { value }
+            None { return }
+        } => id
+        (job! -> has("w") and job!.interims == 0 or (job! -> has("k"))) and job!.status == 0
+            -> if { return }
+        true => hasRoom!
+        hasRoom! and job!.sent < job!.size -> while {
+            patternPart(job!.sent, smaller(job!.size, job!.sent + 16_384)) => bytes
+            link -> write(id, bytes, 0) -> when {
+                Ok(count) {
+                    job!.sent + count => job!.sent
+                    count == (bytes -> len) => hasRoom!
+                }
+                Err(refusal) {
+                    refusalName(refusal) => name
+                    "$index stops at write: $name" -> println
+                    false => hasRoom!
+                    false => job!.isSending
+                }
+            }
+        }
+        job!.isSending and job!.sent == job!.size -> if {
+            false => job!.isSending
+            job! -> has("t") -> if {
+                client.trailerSection() => trailers!
+                trailers! -> field("X-Complete", "true") => added
+                link -> finishWith(id, trailers!)
+            } else { link -> finish(id) } -> when {
+                Ok {}
+                Err(refusal) {
+                    refusalName(refusal) => name
+                    "$index finish: $name" -> println
+                }
+            }
+        }
+        store(self.jobs, index, job!)
+    }
+
+    # Reads what has arrived.
+    collect: mut self, link: mut client.Client, index: Int -> Unit uses Clock, Console {
+        self.jobs[index] => job!
+        job! -> isRunning -> unless { return }
+        job! -> has("l") and not self.isLate -> if { return }
+        job! -> has("p") and not self.hasPaused -> if { return }
+        job!.id -> when {
+            Some(value) { value }
+            None { return }
+        } => id
+        true => goesOn!
+        false => isEnd!
+        goesOn! -> while {
+            [UInt8; ~] => bytes!
+            link -> read(id, bytes!, partOf(self.readsOnce)) -> when {
+                Data(count) {
+                    self.readsOnce -> if { false => goesOn! }
+                    # Other content is the answer of the server.
+                    job!.isSample -> if { job!.isRight and isPattern(bytes!, job!.received) => job!.isRight } else {
+                        bytes! -> file.borrowBytes => source
+                        source -> slice(0, source -> len) => word
+                        "$index says $word" -> println
+                    }
+                    job!.received + count => job!.received
+                }
+                Pending { false => goesOn! }
+                End {
+                    link -> trailers(id) -> hasSome => job!.hasTrailers
+                    true => isEnd!
+                    false => goesOn!
+                }
+                Closed {
+                    "$index closed" -> println
+                    false => goesOn!
+                }
+            }
+        }
+        store(self.jobs, index, job!)
+        isEnd! -> if { self -> finish(index, "complete", -1) }
+    }
+
+    onReply: mut self, link: mut client.Client, reply: move client.Reply, isInterim: Bool -> Unit uses Clock, Console {
+        self -> find(reply.id) => index
+        index >= 0 -> unless {
+            "unknown reply" -> println
+            return
+        }
+        self.jobs[index] => job!
+        isInterim
+            -> if { job!.interims + 1 => job!.interims } else { reply.head.info.status => job!.status }
+        store(self.jobs, index, job!)
+        isInterim -> unless {
+            job! -> has("r") -> if {
+                link -> cancel(reply.id, 8)
+                self -> finish(index, "given-up", -1)
+                return
+            }
+        }
+        self -> feed(link, index)
+        isInterim -> unless { self -> collect(link, index) }
+    }
+
+    onCancelled: mut self, cancellation: client.Cancellation -> Unit uses Console {
+        self -> find(cancellation.id) => index
+        index >= 0 -> unless {
+            "unknown cancellation" -> println
+            return
+        }
+        cancellation.cause -> when {
+            Reset(code) { self -> finish(index, "reset", Int(code)) }
+            Unprocessed { self -> finish(index, "unprocessed", -1) }
+            Malformed { self -> finish(index, "malformed", -1) }
+            TooLarge { self -> finish(index, "too-large", -1) }
+            Stalled { self -> finish(index, "stalled", -1) }
+            Disconnected { self -> finish(index, "disconnected", -1) }
+        }
+    }
+
+    # The number of jobs that are not over, without those that read late.
+    left: self, isLate: Bool -> Int {
+        0 => count!
+        0 => index!
+        index! < (self.jobs -> len) -> while {
+            not (self.jobs[index!] -> isOver) and (isLate or not (self.jobs[index!] -> has("l")))
+                -> if { count! + 1 => count! }
+            index! + 1 => index!
+        }
+        count!
+    }
+
+    collectAll: mut self, link: mut client.Client -> Unit uses Clock, Console {
+        0 => index!
+        index! < (self.jobs -> len) -> while {
+            self.jobs[index!].status > 0 -> if { self -> collect(link, index!) }
+            index! + 1 => index!
+        }
+    }
+}
+
+isSample start: ref Start -> Bool {
+    (start.target -> text.startsWith("/bytes/")) or (start.target -> text.startsWith("/stream/"))
+        or start.target == "/echo" or start.method == "CONNECT"
+}
+
+# Calls that a client refuses. The request has 8 octets.
+misuse link: mut client.Client, id: client.RequestId -> Unit uses Clock, Console {
+    link -> write(id, patternPart(0, 9), 0) -> when {
+        Ok(_) { "?" }
+        Err(refusal) { refusalName(refusal) }
+    } => first
+    link -> finish(id) -> when {
+        Ok { "?" }
+        Err(refusal) { refusalName(refusal) }
+    } => second
+    link -> write(id, patternPart(0, 9), 9) -> when {
+        Ok(count) { count == 0 -> if { "none" } else { "?" } }
+        Err(refusal) { refusalName(refusal) }
+    } => third
+    [UInt8; ~] => bytes!
+    link -> read(id, bytes!, 10) -> when {
+        Pending { "pending" }
+        else { "?" }
+    } => fourth
+    link -> request("CONNECT", "/", Option<UInt64>.None) -> when {
+        Ok(_) { "?" }
+        Err(_) { "invalid" }
+    } => fifth
+    link -> request("GET", "no-slash", Option<UInt64>.None) -> when {
+        Ok(_) { "?" }
+        Err(_) { "invalid" }
+    } => sixth
+    "misuse=$first $second $third $fourth $fifth $sixth" -> println
+}
+
+# The next word of jobs.txt from `start` on.
+wordEnd bytes: [UInt8], start: Int -> Int {
+    start => at!
+    at! < (bytes -> len) and bytes[at!] != ' ' and bytes[at!] != 10
+        -> while { at! + 1 => at! }
+    at!
+}
+
+# Each line has the method, the target, the size and the letters.
+loadStarts all: Text, bytes: [UInt8] -> [Start; ~] {
+    [Start; ~] => starts!
+    0 => at!
+    at! < (bytes -> len) -> while {
+        wordEnd(bytes, at!) => method
+        wordEnd(bytes, method + 1) => target
+        starts! -> push(Start {
+            method: all -> slice(UIntSize(at!), UIntSize(method - at!))
+            target: all -> slice(UIntSize(method + 1), UIntSize(target - method - 1))
+        })
+        wordEnd(bytes, wordEnd(bytes, target + 1) + 1) + 1 => at!
+    }
+    starts!
+}
+
+loadJobs bytes: [UInt8], starts: ref [Start; ~] -> [Job; ~] {
+    [Job; ~] => jobs!
+    0 => at!
+    at! < (bytes -> len) -> while {
+        wordEnd(bytes, wordEnd(bytes, at!) + 1) + 1 => size!
+        0 => number!
+        bytes[size!] != ' ' -> while {
+            number! * 10 + Int(bytes[size!]) - 48 => number!
+            size! + 1 => size!
+        }
+        0 => flags!
+        size! + 1 => at!
+        bytes[at!] != 10 -> while {
+            bytes[at!] == '-' -> unless { flags! + bitOf(bytes[at!]) => flags! }
+            at! + 1 => at!
+        }
+        at! + 1 => at!
+        jobs! -> push(Job {
+            size: number!
+            flags: flags!
+            isSample: isSample(starts[jobs! -> len])
+            stage: Stage.Waiting
+            id: Option<client.RequestId>.None
+            sent: 0
+            isSending: false
+            status: 0
+            interims: 0
+            received: 0
+            isRight: true
+            hasTrailers: false
+        })
+    }
+    jobs!
+}
+
+fetch link: mut client.Client, case: ref Case, end: time.Deadline, lines: ref [UInt8; ~] -> Unit uses Network, Clock, Console {
+    Pace { end: end, slice: case.slice, flags: case.flags, calls: 0 } => pace!
+    lines -> file.borrowBytes => source
+    source -> slice(0, source -> len) => all
+    loadStarts(all, lines) => starts
+    loadJobs(lines, starts) => list
+    Jobs {
+        starts: starts
+        jobs: list
+        isLate: false
+        hasPaused: false
+        readsOnce: pace! -> has(64)
+        isBusy: false
+    } => jobs!
+    afterMillis(2_000) -> when {
+        Ok(value) { value }
+        Err(_) { end }
+    } => pauseEnd
+    pace! -> has(1) -> if { link -> ping => asked }
+    false => isLeaving!
+    true => goesOn!
+    goesOn! -> while {
+        jobs! -> begin(link)
+        (jobs! -> left(false)) == 0 and not jobs!.isLate
+            -> if {
+                true => jobs!.isLate
+                jobs! -> collectAll(link)
+            }
+        not jobs!.hasPaused and isOver(pauseEnd) -> if {
+            true => jobs!.hasPaused
+            jobs! -> collectAll(link)
+        }
+        (jobs! -> left(true)) == 0 and not isLeaving!
+            -> if {
+                pace! -> has(2) -> if { return }
+                true => isLeaving!
+                pace! -> has(4) -> unless { link -> shutdown(end) => asked }
+            }
+        pace! -> next => control
+        link -> next(control) -> when {
+            Ok(event) => event -> when {
+                Interim(reply) { jobs! -> onReply(link, reply, true) }
+                Reply(reply) { jobs! -> onReply(link, reply, false) }
+                Readable(id) { jobs! -> collect(link, jobs! -> find(id)) }
+                Writable(id) { jobs! -> feed(link, jobs! -> find(id)) }
+                Cancelled(cancellation) { jobs! -> onCancelled(cancellation) }
+                Openable { false => jobs!.isBusy }
+                GoAway { "goaway" -> println }
+                PingAck { "ping" -> println }
+                Stopped(ending) {
+                    # Complete responses can still be read.
+                    pace! -> has(64) -> unless {
+                        true => jobs!.isLate
+                        jobs! -> collectAll(link)
+                    }
+                    stopped(ending)
+                    false => goesOn!
+                }
+            }
+            Err(error) { pace! -> goesOn(error) => goesOn! }
+        }
+        runtime.flushStandardOutput()
+        pace! -> work
+    }
+    jobs! -> left(true) => left
+    left > 0 -> if { "left=$left" -> println }
+}
+
+runClient case: ref Case, end: time.Deadline -> Result<Unit, Text> uses Network, Random, Clock, Console, File {
+    load("root.der", 8_192) => bytes
+    bytes -> x509.decode -> when {
+        Ok(certificate) { certificate }
+        Err(_) { Result<Unit, Text>.Err("root") -> return }
+    } => root
+    x509.trustStore() => trust!
+    trust! -> add(root)
+    net.loopback(UInt16(case.port)) -> unified => endpoint
+    endpoint -> connect -> when {
+        Ok(value) { value }
+        Err(_) { Result<Unit, Text>.Err("connect") -> return }
+    } => transport
+    time.wallClock() -> now -> asUnixMilliseconds => millis
+    tls.clientOptions(trust!, client.protocols()) => secure
+    secure -> connect(transport, "peer.test", millis / 1_000, controlOf(end, false)) -> when {
+        Ok(value) { value }
+        Err(error) {
+            report("tls-error", error)
+            Result<Unit, Text>.Ok -> return
+        }
+    } => channel
+    client.options("peer.test") => options!
+    case -> limits(options!.limits) => options!.limits
+    case -> sections(options!.fields) => options!.fields
+    case.interims => options!.maxInterim
+    connection.duration(Long(case.stall)) => options!.stallTimeout
+    options! -> connect(channel) -> when {
+        Ok(value) { value }
+        Err(error) {
+            report("http2-error", error)
+            Result<Unit, Text>.Ok -> return
+        }
+    } => link!
+    load("jobs.txt", 65_536) => lines
+    fetch(link!, case, end, lines)
+    link! -> close
+    Result<Unit, Text>.Ok
+}
+
+impl Case {
+    limits: self, usual: core.Limits -> core.Limits {
+        core.Limits {
+            maxStreams: self.streams > 0 -> if { self.streams } else { usual.maxStreams }
+            connectionWindow: self.connectionWindow > 0 -> if { self.connectionWindow } else { usual.connectionWindow }
+            streamWindow: self.streamWindow > 0 -> if { self.streamWindow } else { usual.streamWindow }
+            connectionSendBuffer: self.connectionSend > 0
+                -> if { self.connectionSend } else { usual.connectionSendBuffer }
+            streamSendBuffer: self.streamSend > 0 -> if { self.streamSend } else { usual.streamSendBuffer }
+        }
+    }
+
+    sections: self, usual: qpack.Limits -> qpack.Limits => qpack.Limits {
+        maxEncodedBytes: self.octets
+        maxSectionBytes: self.octets
+        maxFieldCount: self.fields > 0 -> if { self.fields } else { usual.maxFieldCount }
+    }
+}
+
+loadCase: -> Case uses File {
+    load("case.bin", 64) => bytes
+    Case {
+        port: integerAt(bytes, 0)
+        isServer: integerAt(bytes, 4) == 1
+        connections: integerAt(bytes, 8)
+        millis: integerAt(bytes, 12)
+        slice: integerAt(bytes, 16)
+        streams: integerAt(bytes, 20)
+        streamWindow: integerAt(bytes, 24)
+        connectionWindow: integerAt(bytes, 28)
+        streamSend: integerAt(bytes, 32)
+        connectionSend: integerAt(bytes, 36)
+        octets: integerAt(bytes, 40)
+        fields: integerAt(bytes, 44)
+        interims: integerAt(bytes, 48)
+        stall: integerAt(bytes, 52)
+        flags: integerAt(bytes, 56)
+    }
+}
+
+main {
+    loadCase() => case
+    afterMillis(case.millis) -> when {
+        Ok(end) => case.isServer -> if { runServer(case, end) } else { runClient(case, end) }
+        Err(error) { Result<Unit, Text>.Err(error) }
+    } -> when {
+        Ok {}
+        Err(error) { "error=$error" -> println }
+    }
+}

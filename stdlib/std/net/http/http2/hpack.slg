@@ -1,0 +1,488 @@
+namespace std.net.http.http2.hpack
+
+import std.net.http.http2.hpack as model
+import std.net.http.http3.huffman as huffman
+import std.net.http.http3.qpack as fields
+
+# HPACK (RFC 7541). A decoder belongs to one direction of one connection.
+# 4,096 bytes is the initial SETTINGS_HEADER_TABLE_SIZE. No larger size is
+# advertised. Empty fields cost 32, so at most 128 entries can be live.
+public enum Error {
+    # The block violates RFC 7541. The table is useless afterwards, so the
+    # connection has to end.
+    Invalid
+    # The section exceeds a limit. The rest of the block was still applied to the
+    # table, so the connection can go on without this section.
+    TooLarge
+    # The block has cost far more work than its size, which only an attack does. The
+    # connection has to end.
+    Excessive
+}
+
+# The octets that the rest of a section above the limits may copy into the table. A
+# block can name an entry of nearly 4,096 octets with a single one. Twice the length of
+# the block is what Huffman codes explain. Beyond that this much is permitted, and
+# `Decoder.excess` tells how much it was.
+maxExcess: -> Int => 262_144
+
+struct Location {
+    offset: Int
+    nameBytes: Int
+    totalBytes: Int
+}
+
+public struct Decoder {
+    limits: fields.Limits
+    capacity: Int
+    used: Int
+    first: Int
+    count: Int
+    tail: Int
+    entries: [Location; ~]
+    storage: [UInt8; ~]
+    # What the last block has copied without a reason in its length, if it was TooLarge.
+    public excess: Int
+}
+
+public decoder limits: fields.Limits -> Decoder {
+    [Location; ~] => entries
+    [UInt8; ~] => storage
+    Decoder {
+        limits: limits
+        capacity: 4096
+        used: 0
+        first: 0
+        count: 0
+        tail: 0
+        entries: entries
+        storage: storage
+        excess: 0
+    }
+}
+
+struct StaticField {
+    name: Text
+    value: Text
+}
+
+item name: Text, value: Text -> StaticField => StaticField { name: name, value: value }
+
+# The index of a static field is one-based. Index zero introduces a literal name.
+staticField index: Int -> StaticField => index -> when {
+    == 1 { item(":authority", "") }
+    == 2 { item(":method", "GET") }
+    == 3 { item(":method", "POST") }
+    == 4 { item(":path", "/") }
+    == 5 { item(":path", "/index.html") }
+    == 6 { item(":scheme", "http") }
+    == 7 { item(":scheme", "https") }
+    == 8 { item(":status", "200") }
+    == 9 { item(":status", "204") }
+    == 10 { item(":status", "206") }
+    == 11 { item(":status", "304") }
+    == 12 { item(":status", "400") }
+    == 13 { item(":status", "404") }
+    == 14 { item(":status", "500") }
+    == 15 { item("accept-charset", "") }
+    == 16 { item("accept-encoding", "gzip, deflate") }
+    == 17 { item("accept-language", "") }
+    == 18 { item("accept-ranges", "") }
+    == 19 { item("accept", "") }
+    == 20 { item("access-control-allow-origin", "") }
+    == 21 { item("age", "") }
+    == 22 { item("allow", "") }
+    == 23 { item("authorization", "") }
+    == 24 { item("cache-control", "") }
+    == 25 { item("content-disposition", "") }
+    == 26 { item("content-encoding", "") }
+    == 27 { item("content-language", "") }
+    == 28 { item("content-length", "") }
+    == 29 { item("content-location", "") }
+    == 30 { item("content-range", "") }
+    == 31 { item("content-type", "") }
+    == 32 { item("cookie", "") }
+    == 33 { item("date", "") }
+    == 34 { item("etag", "") }
+    == 35 { item("expect", "") }
+    == 36 { item("expires", "") }
+    == 37 { item("from", "") }
+    == 38 { item("host", "") }
+    == 39 { item("if-match", "") }
+    == 40 { item("if-modified-since", "") }
+    == 41 { item("if-none-match", "") }
+    == 42 { item("if-range", "") }
+    == 43 { item("if-unmodified-since", "") }
+    == 44 { item("last-modified", "") }
+    == 45 { item("link", "") }
+    == 46 { item("location", "") }
+    == 47 { item("max-forwards", "") }
+    == 48 { item("proxy-authenticate", "") }
+    == 49 { item("proxy-authorization", "") }
+    == 50 { item("range", "") }
+    == 51 { item("referer", "") }
+    == 52 { item("refresh", "") }
+    == 53 { item("retry-after", "") }
+    == 54 { item("server", "") }
+    == 55 { item("set-cookie", "") }
+    == 56 { item("strict-transport-security", "") }
+    == 57 { item("transfer-encoding", "") }
+    == 58 { item("user-agent", "") }
+    == 59 { item("vary", "") }
+    == 60 { item("via", "") }
+    == 61 { item("www-authenticate", "") }
+    else { item("", "") }
+}
+
+struct Block {
+    position: Int
+    room: Int
+    octets: [UInt8; ~]
+    starts: [Int; ~]
+}
+
+impl Block {
+    finish: move self -> Option<fields.Section> {
+        self.octets => content
+        self.starts => offsets
+        fields.decoded(content, offsets)
+    }
+
+    # A string length, field index or table size. None can exceed a signed
+    # 31-bit integer on this connection. Check the product before narrowing.
+    integer: mut self, bytes: [UInt8], mask: UInt64 -> Result<Int, Error> {
+        self.position < Int(bytes -> len) -> unless { Result<Int, Error>.Err(model.Error.Invalid) -> return }
+        UInt64(bytes[self.position]) % (mask + 1) => value!
+        self.position + 1 => self.position
+        value! < mask -> if { Result<Int, Error>.Ok(Int(value!)) -> return }
+        UInt64(1) => weight!
+        self.position < Int(bytes -> len) and weight! <= 268_435_456
+            -> while {
+                UInt64(bytes[self.position]) => octet
+                self.position + 1 => self.position
+                value! + (octet % 128) * weight! => value!
+                value! <= 2_147_483_647 -> unless { Result<Int, Error>.Err(model.Error.Invalid) -> return }
+                octet < 128 -> if { Result<Int, Error>.Ok(Int(value!)) -> return }
+                weight! * 128 => weight!
+            }
+        Result<Int, Error>.Err(model.Error.Invalid)
+    }
+
+    endString: mut self, length: Int -> Unit {
+        self.room - length => self.room
+        self.octets -> push(0)
+        self.starts -> push(self.octets -> len)
+    }
+
+    text: mut self, value: Text -> Result<Unit, Error> {
+        Int(value -> len) <= self.room -> unless { Result<Unit, Error>.Err(model.Error.TooLarge) -> return }
+        UIntSize(0) => index!
+        index! < (value -> len) -> while {
+            self.octets -> push(value -> byte(index!))
+            index! + 1 => index!
+        }
+        self -> endString(Int(value -> len))
+        Result<Unit, Error>.Ok
+    }
+
+    literal: mut self, bytes: [UInt8] -> Result<Unit, Error> {
+        self.position < Int(bytes -> len) -> unless { Result<Unit, Error>.Err(model.Error.Invalid) -> return }
+        bytes[self.position] >= 128 => encoded
+        self -> integer(bytes, 127)? => length
+        length <= Int(bytes -> len) - self.position -> unless { Result<Unit, Error>.Err(model.Error.Invalid) -> return }
+        self.position => start
+        start + length => self.position
+        encoded -> if {
+            huffman.decode(bytes, start, self.position, self.octets, self.room) -> when {
+                Ok(count) { self -> endString(count) }
+                Err(failure) => failure -> when {
+                    Invalid { Result<Unit, Error>.Err(model.Error.Invalid) -> return }
+                    TooLong { Result<Unit, Error>.Err(model.Error.TooLarge) -> return }
+                }
+            }
+        } else {
+            length <= self.room -> unless { Result<Unit, Error>.Err(model.Error.TooLarge) -> return }
+            start => index!
+            index! < self.position -> while {
+                self.octets -> push(bytes[index!])
+                index! + 1 => index!
+            }
+            self -> endString(length)
+        }
+        Result<Unit, Error>.Ok
+    }
+
+    indexed: mut self, table: ref Decoder, index: Int, nameOnly: Bool -> Result<Unit, Error> {
+        index > 0 and index <= 61 + table.count -> unless { Result<Unit, Error>.Err(model.Error.Invalid) -> return }
+        index <= 61 -> if {
+            staticField(index) => field
+            self -> text(field.name)?
+            nameOnly -> unless { self -> text(field.value)? }
+        } else {
+            table.entries[(table.first + table.count - (index - 61)) % 128] => location
+            nameOnly -> if { location.nameBytes } else { location.totalBytes } => length
+            length <= self.room -> unless { Result<Unit, Error>.Err(model.Error.TooLarge) -> return }
+            0 => at!
+            at! < length -> while {
+                at! == location.nameBytes -> if { self -> endString(location.nameBytes) }
+                self.octets -> push(table.storage[(location.offset + at!) % 4096])
+                at! + 1 => at!
+            }
+            length == location.nameBytes -> if { self -> endString(location.nameBytes) }
+            nameOnly -> unless { self -> endString(length - location.nameBytes) }
+        }
+        Result<Unit, Error>.Ok
+    }
+
+    # One field line except a table size update. True when it goes into the table.
+    line: mut self, table: ref Decoder, bytes: [UInt8] -> Result<Bool, Error> {
+        self.room >= 32 -> unless { Result<Bool, Error>.Err(model.Error.TooLarge) -> return }
+        self.room - 32 => self.room
+        bytes[self.position] => flags
+        flags >= 128 -> if {
+            self -> integer(bytes, 127)? => index
+            self -> indexed(table, index, false)?
+            Result<Bool, Error>.Ok(false) -> return
+        }
+        flags >= 64 => save
+        save -> if { UInt64(63) } else { UInt64(15) } => mask
+        self -> integer(bytes, mask)? => index
+        index == 0 -> if { self -> literal(bytes)? } else { self -> indexed(table, index, true)? }
+        self -> literal(bytes)?
+        Result<Bool, Error>.Ok(save)
+    }
+
+    # Passes over one field line without storing it.
+    skipLine: mut self, table: ref Decoder, bytes: [UInt8] -> Result<Unit, Error> {
+        bytes[self.position] => flags
+        flags >= 128 -> if { UInt64(127) } else {
+            flags >= 64 -> if { UInt64(63) } else { UInt64(15) }
+        } => mask
+        self -> integer(bytes, mask)? => index
+        index <= 61 + table.count and (index > 0 or flags < 128)
+            -> unless { Result<Unit, Error>.Err(model.Error.Invalid) -> return }
+        flags >= 128 -> if { Result<Unit, Error>.Ok -> return }
+        index == 0 -> if { self -> skipString(bytes)? }
+        self -> skipString(bytes)
+    }
+
+    skipString: mut self, bytes: [UInt8] -> Result<Unit, Error> {
+        self -> integer(bytes, 127)? => length
+        length <= Int(bytes -> len) - self.position -> unless { Result<Unit, Error>.Err(model.Error.Invalid) -> return }
+        self.position + length => self.position
+        Result<Unit, Error>.Ok
+    }
+
+    lastNameIsCookie: self -> Bool {
+        self.starts[(self.starts -> len) - 3] => start
+        "cookie" => name
+        self.starts[(self.starts -> len) - 2] - start - 1 == Int(name -> len)
+            -> unless { false -> return }
+        0 => index!
+        index! < Int(name -> len) -> while {
+            self.octets[start + index!] == (name -> byte(UIntSize(index!)))
+                -> unless { false -> return }
+            index! + 1 => index!
+        }
+        true
+    }
+}
+
+block room: Int, position: Int -> Block {
+    [UInt8; ~] => octets
+    [Int; ~] => starts!
+    starts! -> push(0)
+    Block { position: position, room: room, octets: octets, starts: starts! }
+}
+
+storeLocation entries: mut [Location; ~], index: Int, location: Location -> Unit {
+    index == (entries -> len) -> if { entries -> push(location) } else { location => entries[index] }
+}
+
+storeByte storage: mut [UInt8; ~], index: Int, octet: UInt8 -> Unit {
+    index == (storage -> len) -> if { storage -> push(octet) } else { octet => storage[index] }
+}
+
+impl Decoder {
+    evict: mut self, required: Int -> Unit {
+        self.count > 0 and self.used + required > self.capacity
+            -> while {
+                self.used - 32 - self.entries[self.first].totalBytes => self.used
+                (self.first + 1) % 128 => self.first
+                self.count - 1 => self.count
+            }
+    }
+
+    # Copy from the complete field, not from the table. The name may have
+    # referred to the entry which the insertion itself evicts.
+    insert: mut self, sectionData: ref Block -> Unit {
+        sectionData.starts -> len => after
+        sectionData.starts[after - 3] => start
+        sectionData.starts[after - 2] => middle
+        sectionData.starts[after - 1] => end
+        end - start - 2 => size
+        self -> evict(size + 32)
+        size + 32 > self.capacity -> if { return }
+        Location { offset: self.tail, nameBytes: middle - start - 1, totalBytes: size } => location
+        (self.first + self.count) % 128 => slot
+        storeLocation(self.entries, slot, location)
+        start => index!
+        index! < end - 1 -> while {
+            index! != middle - 1 -> if {
+                sectionData.octets[index!] => octet
+                storeByte(self.storage, self.tail, octet)
+                (self.tail + 1) % 4096 => self.tail
+            }
+            index! + 1 => index!
+        }
+        self.count + 1 => self.count
+        self.used + size + 32 => self.used
+    }
+
+    # A size update of the peer.
+    resize: mut self, sectionData: mut Block, bytes: [UInt8] -> Result<Unit, Error> {
+        sectionData -> integer(bytes, 31)? => size
+        size <= 4096 -> unless { Result<Unit, Error>.Err(model.Error.Invalid) -> return }
+        size => self.capacity
+        self -> evict(0)
+        Result<Unit, Error>.Ok
+    }
+
+    # Applies the lines from `start` on to the table only.
+    skip: mut self, bytes: [UInt8], start: Int -> Result<Unit, Error> {
+        start => position!
+        0 - 2 * Int(bytes -> len) => excess!
+        position! < Int(bytes -> len) -> while {
+            block(4096, position!) => sectionData!
+            bytes[position!] => flags
+            flags >= 32 and flags < 64
+                -> if { Result<Unit, Error>.Err(model.Error.Invalid) -> return }
+            flags < 64 or flags >= 128 -> if { sectionData! -> skipLine(self, bytes)? } else {
+                sectionData! -> line(self, bytes) -> when {
+                    Ok(_) { self -> insert(sectionData!) }
+                    Err(error) => error -> when {
+                        TooLarge {
+                            # No entry can be so large, and the attempt empties the table
+                            # (RFC 7541 section 4.4).
+                            position! => sectionData!.position
+                            sectionData! -> skipLine(self, bytes)?
+                            self -> evict(4097)
+                        }
+                        else { Result<Unit, Error>.Err(error) -> return }
+                    }
+                }
+                excess! + (sectionData!.octets -> len) => excess!
+                excess! <= maxExcess()
+                    -> unless { Result<Unit, Error>.Err(model.Error.Excessive) -> return }
+            }
+            sectionData!.position => position!
+        }
+        excess! > 0 -> if { excess! } else { 0 } => self.excess
+        Result<Unit, Error>.Ok
+    }
+
+    # Only TooLarge leaves the table in step with the peer. After any other error no
+    # block of the connection can be decoded.
+    public decode: mut self, bytes: [UInt8] -> Result<fields.Section, Error> {
+        block(self.limits.maxSectionBytes, 0) => sectionData!
+        0 => position!
+        0 => count!
+        false => hasCookie!
+        # The size updates have to come first.
+        position! < Int(bytes -> len) and bytes[position!] >= 32 and bytes[position!] < 64
+            -> while {
+                self -> resize(sectionData!, bytes)?
+                sectionData!.position => position!
+            }
+        Int(bytes -> len) <= self.limits.maxEncodedBytes => fits!
+        fits! and position! < Int(bytes -> len) -> while {
+            bytes[position!] => flags
+            flags >= 32 and flags < 64
+                -> if { Result<fields.Section, Error>.Err(model.Error.Invalid) -> return }
+            sectionData! -> line(self, bytes) -> when {
+                Ok(save) {
+                    # The parts of a cookie count as one field (RFC 9113 section 8.2.3),
+                    # because a program finds one.
+                    sectionData! -> lastNameIsCookie => isCookie
+                    isCookie and hasCookie! -> unless { count! + 1 => count! }
+                    hasCookie! or isCookie => hasCookie!
+                    count! <= self.limits.maxFieldCount => fits!
+                    fits! -> if {
+                        save -> if { self -> insert(sectionData!) }
+                        sectionData!.position => position!
+                    }
+                }
+                Err(error) => error -> when {
+                    TooLarge { false => fits! }
+                    else { Result<fields.Section, Error>.Err(error) -> return }
+                }
+            }
+        }
+        fits! -> unless {
+            self -> skip(bytes, position!)?
+            Result<fields.Section, Error>.Err(model.Error.TooLarge) -> return
+        }
+        sectionData! -> finish -> when {
+            Some(section) { Result<fields.Section, Error>.Ok(section) }
+            None { Result<fields.Section, Error>.Err(model.Error.Invalid) }
+        }
+    }
+}
+
+# Use a zero-sized encoder table independently of the peer's limit. Indexed fields
+# are all static, and literals are not indexed. Those with credentials are marked, so
+# that no intermediary puts them into the table of another connection.
+appendInteger output: mut [UInt8; ~], flags: UInt8, mask: Int, value: Int -> Unit {
+    value < mask -> if {
+        output -> push(flags + UInt8(value))
+        return
+    }
+    output -> push(flags + UInt8(mask))
+    value - mask => rest!
+    rest! >= 128 -> while {
+        output -> push(UInt8(rest! % 128 + 128))
+        rest! / 128 => rest!
+    }
+    output -> push(UInt8(rest!))
+}
+
+appendString output: mut [UInt8; ~], section: ref fields.Section, span: fields.Span -> Unit {
+    appendInteger(output, 0, 127, span.end - span.start)
+    span.start => index!
+    index! < span.end -> while {
+        output -> push(section.octets[index!])
+        index! + 1 => index!
+    }
+}
+
+appendLine output: mut [UInt8; ~], section: ref fields.Section, index: Int -> Unit {
+    section -> name(index) => name
+    section -> value(index) => value
+    0 => named!
+    1 => slot!
+    slot! <= 61 -> while {
+        staticField(slot!) => field
+        section -> holds(name, field.name) -> if {
+            slot! => named!
+            section -> holds(value, field.value) -> if {
+                output -> push(128 + UInt8(slot!))
+                return
+            }
+        }
+        slot! + 1 => slot!
+    }
+    section -> isSensitive(index) -> if { UInt8(16) } else { UInt8(0) } => flags
+    appendInteger(output, flags, 15, named!)
+    named! == 0 -> if { appendString(output, section, name) }
+    appendString(output, section, value)
+}
+
+impl [UInt8; ~] {
+    public appendBlock: mut self, section: ref fields.Section -> Unit {
+        self -> push(32)
+        0 => index!
+        index! < (section -> fieldCount) -> while {
+            appendLine(self, section, index!)
+            index! + 1 => index!
+        }
+    }
+}

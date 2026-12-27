@@ -1,0 +1,2580 @@
+namespace std.net.http.http2.core
+
+import std.net.http.response as responses
+import std.net.http.http2.frame as frame
+import std.net.http.http2.hpack as hpack
+import std.net.http.http3.frame as shared
+import std.net.http.http3.message as message
+import std.net.http.http3.qpack as qpack
+import sys.file as file
+
+# One HTTP/2 connection for either side (RFC 9113) without input, output or a clock.
+# The owner appends the received octets to `input`, sends what `takeOutput` returns, and
+# calls `tick` with the time in milliseconds. No octet of the peer stops the program.
+
+# What this side grants to the peer and keeps for the program.
+public struct Limits {
+    # Requests that are open at the same time. A server grants them to its client. A
+    # client opens no more, also when the server permits more.
+    public maxStreams: Int
+    # Octets of content that the peer may send ahead of the program, on all streams
+    # together and on each one. Streams that the program does not read hold their part of
+    # the first number: when it is used up, the others get nothing more either. Only
+    # `maxStreams` times the second number makes them independent. That is what a client
+    # has at first. A server has less, because anyone can make it hold that much.
+    public connectionWindow: Int
+    public streamWindow: Int
+    # Octets of content that `write` takes ahead of the peer and the transport, on all
+    # streams together and on each one. A stream may have 16,384 of them whatever the
+    # others hold. Content that comes with the whole message is taken in any size and
+    # stays in memory until the peer wants it, so large content belongs into `write`.
+    public connectionSendBuffer: Int
+    public streamSendBuffer: Int
+}
+
+public limits: -> Limits => Limits {
+    maxStreams: 100
+    connectionWindow: 1_048_576
+    streamWindow: 262_144
+    connectionSendBuffer: 1_048_576
+    streamSendBuffer: 262_144
+}
+
+impl Limits {
+    # The connection window begins with 65,535 octets and cannot shrink (RFC 9113
+    # section 6.9.2).
+    public isValid: self -> Bool {
+        self.maxStreams >= 1 and self.maxStreams <= 65_536
+            and self.streamWindow >= 1 and self.streamWindow <= 1_073_741_824
+            and self.connectionWindow >= 65_535 and self.connectionWindow <= 1_073_741_824
+            and self.streamSendBuffer >= 1 and self.streamSendBuffer <= 1_073_741_824
+            and self.connectionSendBuffer >= 1 and self.connectionSendBuffer <= 1_073_741_824
+    }
+}
+
+# Names one request of a connection. A name outlives its request.
+public struct RequestId {
+    # The number of the stream.
+    public number: UInt64
+    # The place in the table of requests.
+    place: Int
+}
+
+public struct Request {
+    public id: RequestId
+    public head: message.Request
+}
+
+public struct Reply {
+    public id: RequestId
+    public head: message.Reply
+}
+
+public enum Cause {
+    Reset(UInt64)
+    Unprocessed
+    Malformed
+    TooLarge
+    Stalled
+    Disconnected
+}
+
+public struct Cancellation {
+    public id: RequestId
+    public cause: Cause
+}
+
+public enum Event {
+    Request(Request)
+    Interim(Reply)
+    Reply(Reply)
+    Readable(RequestId)
+    Writable(RequestId)
+    Cancelled(Cancellation)
+    Openable
+    GoAway
+    PingAck
+}
+
+public enum ReadResult {
+    Data(Int)
+    Pending
+    End
+    Closed
+}
+
+public enum Refusal {
+    Closed
+    OutOfOrder
+    WrongLength
+    HeadTooLarge
+    Busy
+    Leaving
+    Unwanted
+}
+
+# Why the connection takes and sends nothing more.
+public enum Ending {
+    # No request is left after `leave` or after GOAWAY of the server.
+    Finished
+    # The peer has ended it with this error code, or without one.
+    Peer(UInt64)
+    # The peer broke a rule and was told this code.
+    Local(UInt64)
+}
+
+never: -> UInt64 => 18_446_744_073_709_551_615
+
+# A batch of output ends once it has this many octets, so that the owner looks for
+# input often enough. It fills four TLS records.
+batchLimit: -> Int => 65_536
+
+# The octets of one TLS record. DATA frames are cut to fill them.
+recordLimit: -> Int => 16_384
+
+# The content that a stream may hold whatever the others do.
+fairShare: -> Int => 16_384
+
+# A client may leave this many sweeps without progress before its request has stalled.
+sweepLimit: -> Int => 8
+
+# What is discarded after a response at most, and for how many milliseconds.
+discardLimit: -> UInt64 => 1_048_576
+
+discardTime: -> UInt64 => 2_000
+
+# How long the last GOAWAY waits for the answer to PING at most.
+leavingTime: -> UInt64 => 2_000
+
+# How many streams that this side has reset are remembered. Later frames for them are
+# dropped, because the peer may have sent them before it knew (RFC 9113 section 5.1). A
+# client that waits for no SETTINGS can cause about 2,000 at once, see `freeRefusals`.
+resetLimit: -> Int => 4_096
+
+# ---- The limits against abuse (RFC 9113 section 10.5)
+
+# Answers that the peer causes and has not taken: acknowledgments and RST_STREAM. A peer
+# that asks without reading makes them pile up (CVE-2019-9512, 9514 and 9515).
+maxOwed: -> Int => 1_000
+
+# Frames that change nothing for a message cost time only (CVE-2019-9511, 9513, 9517
+# and 9518): PING, SETTINGS, PRIORITY, WINDOW_UPDATE, CONTINUATION, unknown frames,
+# DATA without content, and frames for closed streams. Each costs 64 octets and its
+# payload. Two kinds of them are free, because a peer that reads slowly or has not yet
+# learned of RST_STREAM must send them, and each one takes at least an octet of content:
+# WINDOW_UPDATE that only gives back what content of this side has used up, and DATA that
+# was allowed on a stream when this side has reset it.
+#
+# A DATA frame of this side that a small window has cut belongs to the WINDOW_UPDATE that
+# has opened the window. SETTINGS can open the windows of all streams at once, so what is
+# cut without a WINDOW_UPDATE costs as much as a frame of the peer.
+frameCost: -> Int => 64
+
+# Each frame that moves a message in either direction pays for one PING and two
+# WINDOW_UPDATE, and each octet of its content pays one more. Some peers send that much
+# for every small message. What was paid too much counts later, because such frames can
+# arrive long after the content for which they are.
+usefulPay: -> Int => 208
+
+maxSavings: -> Int => 10_485_760
+
+# About 10,000 frames that nothing has paid for end the connection. Time pays about 100
+# of them in a second. So a peer may send a PING now and then on an idle connection, but
+# not as many as it can.
+maxBurden: -> Int => 655_360
+
+burdenPerMillisecond: -> UInt64 => 6
+
+# A request that is opened and reset costs the server a head and the work of the program
+# but the client next to nothing (CVE-2023-44487). The same holds when the client makes
+# the server reset it (CVE-2025-8671). A client may waste 1,000 requests at once and 33
+# in each second, the numbers of nghttp2, and one more for each that it lets finish.
+wasteCost: -> UInt64 => 1_000
+
+maxWaste: -> UInt64 => 1_000_000
+
+wastePerMillisecond: -> UInt64 => 33
+
+# A client learns the number of streams only from the SETTINGS of the server. So many
+# requests above it are no waste before the client has confirmed them.
+freeRefusals: -> Int => 1_000
+
+# The most octets of an encoded section. A section above the limits is still decoded, so
+# that the table for the next ones is right, but not without an end (CVE-2024-27316).
+blockLimit limits: qpack.Limits -> Int {
+    larger(262_144, limits.maxEncodedBytes)
+}
+
+smaller left: Int, right: Int -> Int => left < right -> if { left } else { right }
+
+larger left: Int, right: Int -> Int => left > right -> if { left } else { right }
+
+earlier left: UInt64, right: UInt64 -> UInt64 => left < right -> if { left } else { right }
+
+append output: mut [UInt8; ~], source: [UInt8], start: Int, end: Int -> Unit {
+    start => index!
+    index! < end -> while {
+        output -> push(source[index!])
+        index! + 1 => index!
+    }
+}
+
+store numbers: mut [Int; ~], index: Int, number: Int -> Unit {
+    number => numbers[index]
+}
+
+# Octets that wait in the order in which they came.
+struct Queue {
+    octets: [UInt8; ~]
+    start: Int
+}
+
+emptyQueue: -> Queue {
+    [UInt8; ~] => octets
+    Queue { octets: octets, start: 0 }
+}
+
+impl Queue {
+    length: self -> Int => (self.octets -> len) - self.start
+
+    add: mut self, source: [UInt8], start: Int, end: Int -> Unit {
+        append(self.octets, source, start, end)
+    }
+
+    # Moves the first `count` octets to the end of `output`.
+    take: mut self, count: Int, output: mut [UInt8; ~] -> Unit {
+        append(output, self.octets, self.start, self.start + count)
+        self.start + count => self.start
+        self.octets -> len => end
+        self.start >= 65_536 or self.start == end -> unless { return }
+        self.start * 2 >= end -> if {
+            [UInt8; ~] => rest!
+            append(rest!, self.octets, self.start, end)
+            rest! => self.octets
+            0 => self.start
+        }
+    }
+
+    clear: mut self -> Unit {
+        [UInt8; ~] => self.octets
+        0 => self.start
+    }
+}
+
+# What this side receives for a request.
+enum Phase {
+    # The final response has not come. Only for a client.
+    Head
+    # The program can read the content.
+    Content
+    # Nobody reads the content. What still comes is discarded.
+    Drain
+    Over
+}
+
+# What this side sends for a request.
+enum Stage {
+    # The final response has not begun. Only for a server.
+    Waiting
+    Content
+    # The program is done. The rest leaves as the peer takes it.
+    Finishing
+    # Everything is part of the output, or the peer wants nothing more.
+    Over
+}
+
+struct Exchange {
+    # The number is 0 for an unused place.
+    id: RequestId
+    isHead: Bool
+    isConnect: Bool
+    # Whether the stream carries a tunnel now.
+    isTunnel: Bool
+
+    phase: Phase
+    check: message.ContentCheck
+    content: Queue
+    # At most one.
+    trailers: [message.Fields; ~]
+    # What the peer may still send, and what it was not granted again yet.
+    window: Int
+    freed: Int
+    # Whether the peer has ended its side.
+    hasEnded: Bool
+    # Whether the program has read the content to its end.
+    hasRead: Bool
+    # Whether the client waits for the status 100 before it sends content.
+    expectsContinue: Bool
+    # Whether the content stays readable after the end of the response.
+    keepsContent: Bool
+    # How many interim responses have come, and the size of their heads together.
+    interims: Int
+    interimSize: UInt64
+    hasReply: Bool
+
+    stage: Stage
+    # Complete HEADERS frames, and where the last head begins that may still get the end
+    # of the stream, or -1.
+    heads: [UInt8; ~]
+    lastHead: Int
+    # Whether the last frame of `heads` ends the stream.
+    endsWithHead: Bool
+    queue: Queue
+    # The encoded trailer section, or nothing.
+    ending: [UInt8; ~]
+    # Whether the message cannot have content, whatever the program wants.
+    isBare: Bool
+    # How much content the program may still write, `never` for any amount.
+    remaining: UInt64
+    # The send window of the stream less the initial one, so that a new initial value
+    # costs nothing.
+    credit: Int
+    # Whether the peer knows the stream.
+    hasBegun: Bool
+    isUnwanted: Bool
+
+    # Whether the program waits for a Readable or a Writable event.
+    awaitsReadable: Bool
+    awaitsWritable: Bool
+    # Whether the request is in `Core.unread` and in `Core.writable`.
+    isUnread: Bool
+    isWritable: Bool
+    # Counts the sweeps in a row in which the peer has kept the request waiting.
+    waited: Int
+    discarded: UInt64
+    # When discarding ends: `never` before it begins, 0 when it has to begin.
+    discardEnd: UInt64
+    # Whether the peer is asked to stop once the response is complete.
+    asksToStop: Bool
+    # Whether the stream counts against the limit.
+    isOpen: Bool
+    # Whether the place becomes free at the next `tick`, and whether the program cannot
+    # reach the request any more.
+    isLeaving: Bool
+    isGone: Bool
+}
+
+# A stream and the place of its request.
+struct Entry {
+    id: Int
+    place: Int
+}
+
+public struct Core {
+    # Received octets. Only the owner appends to them.
+    public input: [UInt8; ~]
+    inputAt: Int
+    isServer: Bool
+    limits: Limits
+    fields: qpack.Limits
+    maxInterim: Int
+    decoder: hpack.Decoder
+    # How much of the preface of the client was found right.
+    prefaceAt: Int
+    # Whether the SETTINGS of the peer have come, and its answer to those of this side.
+    hasSettings: Bool
+    isAcknowledged: Bool
+
+    # The section that arrives in several frames, for the stream `blockId` or none.
+    encoded: [UInt8; ~]
+    blockId: Int
+    blockEnds: Bool
+
+    # Frames that leave before any others.
+    control: [UInt8; ~]
+    owed: Int
+    # Whether a request may have something to send.
+    isDirty: Bool
+
+    exchanges: [Exchange; ~]
+    free: [Int; ~]
+    # The requests in the order of their streams.
+    entries: [Entry; ~]
+    # Places that become free.
+    leaving: [Int; ~]
+    openStreams: Int
+    # The highest stream of the peer or, for a client, of this side, and the highest one
+    # that was accepted. Only the second goes into GOAWAY.
+    highest: Int
+    accepted: Int
+    # The highest stream of a client whose head has left.
+    begun: Int
+    # The stream that has sent content last.
+    turn: Int
+    # Streams that this side has reset, a ring.
+    resets: [Int; ~]
+    resetAt: Int
+
+    # What the peer allows: requests, the first window of a stream and the size of a
+    # section.
+    peerStreams: Int
+    initialWindow: Int
+    peerSection: UInt64
+    # The send window of the connection, and a bound for `Exchange.credit`.
+    credit: Int
+    largestCredit: Int
+    # Whether content has left since the last sweep, and whether the peer has sent a part
+    # of a message.
+    hasMoved: Bool
+    hasArrived: Bool
+    # What the peer may still send on all streams, and what it was not granted again.
+    window: Int
+    freed: Int
+    # Content of the program that waits.
+    queued: UInt64
+
+    # What the peer has caused.
+    events: [Event; ~]
+    # Requests of which the program has read a part of what was there, and those that have
+    # room for content again.
+    unread: [RequestId; ~]
+    writable: [RequestId; ~]
+    # Whether it is the turn of these two before the next event of the peer, and which of
+    # them comes first then.
+    isOwnDue: Bool
+    isWritableDue: Bool
+    awaitsOpenable: Bool
+    # Whether PING of the program is under way.
+    isPinging: Bool
+
+    now: UInt64
+    # The earliest `discardEnd`, or before it.
+    nextEnd: UInt64
+    burden: Int
+    # How much credit the peer can still give back for content that has left. Each octet
+    # counts twice, for its stream and for the connection.
+    returnable: UInt64
+    # How many WINDOW_UPDATE frames have come for which no DATA frame was cut yet.
+    openings: UInt64
+    # How much the peer may have sent on streams before it learned that this side has
+    # reset them.
+    strays: UInt64
+    waste: UInt64
+    earlyRefusals: Int
+    sweepPeriod: UInt64
+    nextSweep: UInt64
+    # Whether no more requests begin, how many GOAWAY frames a server has sent, and when
+    # the second one leaves at the latest.
+    isLeaving: Bool
+    goAways: Int
+    lastGoAwayAt: UInt64
+    # The highest stream that the server has said to process.
+    peerLast: Int
+    peerCode: UInt64
+    endsAt: UInt64
+    hasInputEnded: Bool
+    ending: Option<Ending>
+    # The value of a date field for the present second, or nothing.
+    date: [UInt8; ~]
+}
+
+public create isServer: Bool, limits: Limits, fields: qpack.Limits, maxInterim: Int, stallTimeout: UInt64 -> Core {
+    [UInt8; ~] => control!
+    control! -> frame.appendStart(isServer, limits.maxStreams, limits.streamWindow, fields.maxSectionBytes)
+    limits.connectionWindow > 65_535
+        -> if { control! -> frame.appendWindow(0, limits.connectionWindow - 65_535) }
+    UInt64(sweepLimit()) => count
+    Core {
+        input: [UInt8; ~]
+        inputAt: 0
+        isServer: isServer
+        limits: limits
+        fields: fields
+        maxInterim: maxInterim
+        decoder: hpack.decoder(fields)
+        prefaceAt: 0
+        hasSettings: false
+        isAcknowledged: false
+        encoded: [UInt8; ~]
+        blockId: 0
+        blockEnds: false
+        control: control!
+        owed: 0
+        isDirty: false
+        exchanges: [Exchange; ~]
+        free: [Int; ~]
+        entries: [Entry; ~]
+        leaving: [Int; ~]
+        openStreams: 0
+        highest: isServer -> if { 0 } else { -1 }
+        accepted: 0
+        begun: 0
+        turn: 0
+        resets: [Int; ~]
+        resetAt: 0
+        # RFC 9113 section 6.5.2 recommends at least this many. More could be refused
+        # before the SETTINGS of the server tell the number.
+        peerStreams: 100
+        initialWindow: 65_535
+        peerSection: never()
+        credit: 65_535
+        largestCredit: 0
+        hasMoved: false
+        hasArrived: false
+        window: limits.connectionWindow
+        freed: 0
+        queued: 0
+        events: [Event; ~]
+        unread: [RequestId; ~]
+        writable: [RequestId; ~]
+        isOwnDue: false
+        isWritableDue: false
+        awaitsOpenable: false
+        isPinging: false
+        now: 0
+        nextEnd: never()
+        burden: 0
+        returnable: 0
+        openings: 0
+        strays: 0
+        waste: 0
+        earlyRefusals: 0
+        sweepPeriod: stallTimeout > 0 -> if { (stallTimeout - 1) / count + 1 } else { never() }
+        nextSweep: 0
+        isLeaving: false
+        goAways: 0
+        lastGoAwayAt: never()
+        peerLast: 2_147_483_647
+        peerCode: 0
+        endsAt: never()
+        hasInputEnded: false
+        ending: Option<Ending>.None
+        date: [UInt8; ~]
+    }
+}
+
+createExchange id: RequestId, credit: Int, window: Int -> Exchange => Exchange {
+    id: id
+    isHead: false
+    isConnect: false
+    isTunnel: false
+    phase: Phase.Head
+    check: message.contentCheck(Option<UInt64>.None)
+    content: emptyQueue()
+    trailers: [message.Fields; ~]
+    window: window
+    freed: 0
+    hasEnded: false
+    hasRead: false
+    expectsContinue: false
+    keepsContent: false
+    interims: 0
+    interimSize: 0
+    hasReply: false
+    stage: Stage.Waiting
+    heads: [UInt8; ~]
+    lastHead: -1
+    endsWithHead: false
+    queue: emptyQueue()
+    ending: [UInt8; ~]
+    isBare: false
+    remaining: 0
+    credit: credit
+    hasBegun: false
+    isUnwanted: false
+    awaitsReadable: false
+    awaitsWritable: false
+    isUnread: false
+    isWritable: false
+    waited: 0
+    discarded: 0
+    discardEnd: never()
+    asksToStop: false
+    isOpen: false
+    isLeaving: false
+    isGone: false
+}
+
+impl RequestId {
+    public isSame: self, other: RequestId -> Bool => self.number == other.number
+}
+
+# The fields of a section that `message` has written for HTTP/3. It has only
+# literals and entries of the static table, so it can always be read.
+fieldsOf section: [UInt8] -> qpack.Section {
+    qpack.Limits {
+        maxEncodedBytes: 2_147_483_647
+        maxSectionBytes: 2_147_483_647
+        maxFieldCount: 2_147_483_647
+    } => unlimited
+    qpack.decode(section, 0, section -> len, unlimited) -> when {
+        Ok(value) { value }
+        Err(_) { qpack.empty() }
+    }
+}
+
+lengthOf contentLength: Option<UInt64> -> UInt64 => contentLength -> when {
+    Some(length) { length }
+    None { never() }
+}
+
+setFlag heads: mut [UInt8; ~], index: Int -> Unit {
+    heads[index] + 1 => heads[index]
+}
+
+isRight result: Result<Unit, shared.Failure> -> Bool => result -> when {
+    Ok { true }
+    Err(_) { false }
+}
+
+impl Exchange {
+    # ---- Questions
+
+    isReading: self -> Bool => self.phase -> when {
+        Content { true }
+        else { false }
+    }
+
+    awaitsHead: self -> Bool => self.phase -> when {
+        Head { true }
+        else { false }
+    }
+
+    isDraining: self -> Bool => self.phase -> when {
+        Drain { true }
+        else { false }
+    }
+
+    hasReceived: self -> Bool => self.phase -> when {
+        Over { true }
+        else { false }
+    }
+
+    isSending: self -> Bool => self.stage -> when {
+        Content { true }
+        else { false }
+    }
+
+    isFinishing: self -> Bool => self.stage -> when {
+        Finishing { true }
+        else { false }
+    }
+
+    hasSent: self -> Bool => self.stage -> when {
+        Over { true }
+        else { false }
+    }
+
+    awaitsAnswer: self -> Bool => self.stage -> when {
+        Waiting { true }
+        else { false }
+    }
+
+    # Whether the program needs no news of the request.
+    isDone: self, isServer: Bool -> Bool {
+        self.isGone -> if { true -> return }
+        # A complete response counts, whatever happens afterwards.
+        isServer -> unless { self.hasEnded -> return }
+        ((self -> isFinishing) or (self -> hasSent))
+            and not ((self -> isReading) and self.keepsContent)
+    }
+
+    # Whether `read` would return something else than Pending.
+    hasNews: self -> Bool => (self -> isReading) and (self.hasEnded or (self.content -> length) > 0)
+
+    # Whether something waits for room of the peer or the transport.
+    hasOutput: self -> Bool {
+        (self.heads -> len) > 0 or (self.queue -> length) > 0 or (self.ending -> len) > 0
+    }
+
+    # Whether the program can write content, and how much of it at most.
+    room: self, limits: Limits, queued: UInt64 -> Int {
+        self.queue -> length => held
+        UInt64(limits.connectionSendBuffer) => most
+        queued < most -> if { Int(most - queued) } else { 0 } => left
+        smaller(limits.streamSendBuffer - held, left) => shared
+        larger(0, larger(shared, smaller(limits.streamSendBuffer, fairShare()) - held))
+    }
+
+    # ---- Changes
+
+    # Adds a head to those that wait.
+    addHead: mut self, section: ref qpack.Section, isLast: Bool -> Unit {
+        [UInt8; ~] => encoded!
+        encoded! -> hpack.appendBlock(section)
+        self.heads -> len => self.lastHead
+        self.heads -> frame.appendFields(Int(self.id.number), encoded!, isLast)
+        isLast => self.endsWithHead
+    }
+
+    # The program is done with sending. The last head gets the end when nothing follows
+    # and it has not left.
+    finishSending: mut self -> Unit {
+        Stage.Finishing => self.stage
+        false => self.awaitsWritable
+        0 => self.waited
+        self.lastHead >= 0 and not self.endsWithHead and (self.queue -> length) == 0 and (self.ending -> len) == 0
+            -> if {
+                setFlag(self.heads, self.lastHead + 4)
+                true => self.endsWithHead
+            }
+    }
+
+    # Forgets what was not sent yet.
+    stopSending: mut self -> Unit {
+        Stage.Over => self.stage
+        false => self.awaitsWritable
+        self.queue -> clear
+        [UInt8; ~] => self.heads
+        [UInt8; ~] => self.ending
+        -1 => self.lastHead
+    }
+
+    # Forgets what the program has not read and returns how much that was.
+    dropContent: mut self -> Int {
+        self.content -> length => count
+        self.content -> clear
+        false => self.awaitsReadable
+        count
+    }
+}
+
+impl Core {
+    # ---- The tables
+
+    # Takes a request out of its place, so that it can be changed. `putBack` has to
+    # follow.
+    takeOut: mut self, place: Int -> Exchange {
+        (self.exchanges -> len) - 1 => last
+        place < last -> if { self.exchanges -> exchange(place, last) }
+        self.exchanges -> take(last)
+    }
+
+    putBack: mut self, place: Int, current: move Exchange -> Unit {
+        self.exchanges -> len => last
+        self.exchanges -> push(current)
+        place < last -> if { self.exchanges -> exchange(place, last) }
+    }
+
+    # The place of a request, or -1 after its end.
+    placeOf: self, id: RequestId -> Int {
+        id.place < (self.exchanges -> len) and id.number > 0
+            -> unless { -1 -> return }
+        self.exchanges[id.place].id.number == id.number and not self.exchanges[id.place].isGone
+            -> if { id.place } else { -1 }
+    }
+
+    # The position in `entries` of the first stream from `id` on.
+    entryFrom: self, id: Int -> Int {
+        0 => low!
+        self.entries -> len => high!
+        low! < high! -> while {
+            (low! + high!) / 2 => middle
+            self.entries[middle].id < id
+                -> if { middle + 1 => low! } else { middle => high! }
+        }
+        low!
+    }
+
+    # The place of the request on a stream, or -1.
+    placeOfStream: self, id: Int -> Int {
+        self -> entryFrom(id) => index
+        index < (self.entries -> len) and self.entries[index].id == id
+            -> unless { -1 -> return }
+        self.entries[index].place => place
+        self.exchanges[place].isGone -> if { -1 } else { place }
+    }
+
+    # What the peer may send on a new stream. A client may still count with the first
+    # window of the protocol.
+    firstWindow: self -> Int {
+        self.isServer and not self.isAcknowledged
+            -> if { larger(self.limits.streamWindow, 65_535) } else { self.limits.streamWindow }
+    }
+
+    # Begins a request on a new stream and returns its place.
+    admit: mut self, number: Int -> Int {
+        (self.free -> len) == 0 -> if {
+            self.free -> push(self.exchanges -> len)
+            self.exchanges -> push(createExchange(RequestId { number: 0, place: 0 }, 0, 0))
+        }
+        self.free -> take((self.free -> len) - 1) => place
+        self -> firstWindow => window
+        self -> takeOut(place) => unused
+        createExchange(RequestId { number: UInt64(number), place: place }, 0, window) => created!
+        true => created!.isOpen
+        self -> putBack(place, created!)
+        self.entries -> push(Entry { id: number, place: place })
+        self.openStreams + 1 => self.openStreams
+        place
+    }
+
+    # Empties the places of the requests that are over. Until now the program could ask
+    # for the end again.
+    releaseAll: mut self -> Unit {
+        (self.leaving -> len) > 0 -> while {
+            self.leaving -> take((self.leaving -> len) - 1) => place
+            self -> takeOut(place) => former
+            self -> entryFrom(Int(former.id.number)) => index
+            self.entries -> take(index) => entry
+            self -> putBack(place, createExchange(RequestId { number: 0, place: 0 }, 0, 0))
+            self.free -> push(place)
+        }
+    }
+
+    # Takes note of a stream that this side has reset, on which the peer could still send
+    # `window` octets.
+    remember: mut self, number: Int, window: Int -> Unit {
+        self.strays + UInt64(window) => self.strays
+        (self.resets -> len) < resetLimit() -> if {
+            self.resets -> push(number)
+            return
+        }
+        store(self.resets, self.resetAt, number)
+        (self.resetAt + 1) % resetLimit() => self.resetAt
+    }
+
+    # Whether frames for a stream without a request are no fault of the peer: this side
+    # has reset the stream a short time ago, or does not take it after GOAWAY.
+    excuses: self, number: Int -> Bool {
+        self.goAways == 2 and number > self.accepted -> if { true -> return }
+        0 => index!
+        index! < (self.resets -> len) -> while {
+            self.resets[index!] == number -> if { true -> return }
+            index! + 1 => index!
+        }
+        false
+    }
+
+    # ---- The end of streams
+
+    # Counts a stream that both sides have ended as closed, and lets go of a request
+    # that is over for the program as well.
+    settle: mut self, current: mut Exchange -> Unit {
+        current.isOpen and current.hasEnded and (current -> hasSent)
+            -> if {
+                self -> closeStream(current)
+                self.waste > wasteCost()
+                    -> if { self.waste - wasteCost() } else { UInt64(0) } => self.waste
+            }
+        not current.isOpen and (current -> hasReceived)
+            -> if { self -> letGo(current) }
+    }
+
+    # A request of a client that waits for a free stream can begin then.
+    closeStream: mut self, current: mut Exchange -> Unit {
+        false => current.isOpen
+        self.openStreams - 1 => self.openStreams
+        self.isServer -> unless { true => self.isDirty }
+    }
+
+    letGo: mut self, current: mut Exchange -> Unit {
+        current.isLeaving -> if { return }
+        true => current.isLeaving
+        self.leaving -> push(current.id.place)
+    }
+
+    silence: mut self, current: mut Exchange -> Unit {
+        self.queued - UInt64(current.queue -> length) => self.queued
+        current -> stopSending
+    }
+
+    # Ends a request without a word to the peer.
+    forget: mut self, current: mut Exchange -> Unit {
+        self -> silence(current)
+        current -> dropContent => count
+        self.freed + count => self.freed
+        Phase.Over => current.phase
+        current.isOpen -> if { self -> closeStream(current) }
+        true => current.isGone
+        self -> letGo(current)
+    }
+
+    # Ends a request with RST_STREAM. A stream that the peer does not know yet is only
+    # skipped.
+    reset: mut self, current: mut Exchange, code: UInt64 -> Unit {
+        current.isOpen and current.hasBegun
+            -> if { self -> appendReset(Int(current.id.number), code, current -> granted) }
+        self -> forget(current)
+    }
+
+    # The peer could still send `window` octets on the stream.
+    appendReset: mut self, number: Int, code: UInt64, window: Int -> Unit {
+        self.control -> frame.appendReset(number, UInt32(code))
+        self -> remember(number, window)
+    }
+
+    # Tells the program that a request has ended early, unless it was done with it.
+    report: mut self, current: ref Exchange, cause: Cause -> Unit {
+        current -> isDone(self.isServer) -> if { return }
+        self.events -> push(Event.Cancelled(Cancellation { id: current.id, cause: cause }))
+    }
+
+    # Ends a request because of the peer. A response that is complete counts whatever
+    # happens afterwards, so then a client only gives up the rest of its request.
+    abandon: mut self, current: mut Exchange, code: UInt64, cause: Cause -> Unit {
+        self.isServer or not current.hasEnded
+            -> if {
+                self -> report(current, cause)
+                self -> reset(current, code)
+                return
+            }
+        current.isOpen -> if { self -> appendReset(Int(current.id.number), code, 0) }
+        self -> dropRequest(current)
+    }
+
+    # Sends nothing more of a request whose response is complete.
+    dropRequest: mut self, current: mut Exchange -> Unit {
+        true => current.isUnwanted
+        current.awaitsWritable
+            -> if { self.events -> push(Event.Writable(current.id)) }
+        self -> silence(current)
+        self -> settle(current)
+    }
+
+    # Ends a request because the peer broke a rule for it.
+    reject: mut self, place: Int, code: UInt64, cause: Cause -> Unit {
+        self -> takeOut(place) => current!
+        self -> abandon(current!, code, cause)
+        self -> putBack(place, current!)
+        self -> bear(0)
+        self -> wasteOne
+        self -> owe
+    }
+
+    # Refuses a stream for which there is no request and on which the peer could still
+    # send `window` octets.
+    refuse: mut self, number: Int, code: UInt64, window: Int -> Unit {
+        self -> appendReset(number, code, window)
+        self -> owe
+    }
+
+    # ---- The end of the connection
+
+    public isOver: self -> Bool => self.ending -> when {
+        Some(_) { true }
+        None { false }
+    }
+
+    # Ends the connection because of the peer and tells it why.
+    fail: mut self, code: UInt64 -> Unit {
+        self -> isOver -> if { return }
+        self.control -> frame.appendGoAway(self.accepted, UInt32(code))
+        self -> end(Ending.Local(code))
+    }
+
+    # Ends all requests. Only what `takeOutput` still returns has to be sent. The program
+    # can go on to read content that is complete, unless it owes a response for it, and
+    # `next` still tells it of what it has left of that.
+    public end: mut self, ending: Ending -> Unit {
+        self -> isOver -> if { return }
+        Option<Ending>.Some(ending) => self.ending
+        0 => index!
+        index! < (self.entries -> len) -> while {
+            self -> disconnect(self.entries[index!].place)
+            index! + 1 => index!
+        }
+        self -> dropInput
+    }
+
+    public dropInput: mut self -> Unit {
+        [UInt8; ~] => self.input
+        0 => self.inputAt
+    }
+
+    disconnect: mut self, place: Int -> Unit {
+        self.exchanges[place].isGone -> if { return }
+        self -> takeOut(place) => current!
+        not current!.hasEnded or (self.isServer and not (current! -> hasSent))
+            -> if {
+                # The peer cannot have processed a request that has not left (RFC 9113
+                # section 8.7).
+                current!.hasBegun -> if { Cause.Disconnected } else { Cause.Unprocessed } => cause
+                self -> report(current!, cause)
+                self -> forget(current!)
+            } else {
+                self -> silence(current!)
+                true => current!.isUnwanted
+                self -> settle(current!)
+            }
+        self -> putBack(place, current!)
+    }
+
+    # Takes note that the peer sends nothing more. A server still sends the responses
+    # that are complete as far as the windows permit; the owner calls `end` when no
+    # output is left.
+    public endInput: mut self -> Unit {
+        self.hasInputEnded or (self -> isOver) -> if { return }
+        true => self.hasInputEnded
+        0 => index!
+        index! < (self.entries -> len) -> while {
+            self.entries[index!].place => place
+            self.isServer and (self.exchanges[place] -> isFinishing)
+                -> unless { self -> disconnect(place) }
+            index! + 1 => index!
+        }
+    }
+
+    public ended: self -> Bool => self.hasInputEnded
+
+    # The end after all requests, unless the peer has named an error.
+    finished: self -> Ending => self.peerCode == 0
+        -> if { Ending.Finished } else { Ending.Peer(self.peerCode) }
+
+    # The error code of GOAWAY from the peer.
+    public codeOfPeer: self -> UInt64 => self.peerCode
+
+    public reason: self -> Ending => self.ending -> when {
+        Some(ending) { ending }
+        None { Ending.Finished }
+    }
+
+    # ---- Limits against abuse
+
+    # Counts an answer that the peer has caused and not taken yet.
+    owe: mut self -> Unit {
+        self.owed + 1 => self.owed
+        self.owed > maxOwed() -> if { self -> fail(frame.excessiveLoad()) }
+    }
+
+    # Counts a frame that changes nothing for a message.
+    bear: mut self, length: Int -> Unit {
+        self.burden + frameCost() + length => self.burden
+        self.burden > maxBurden() -> if { self -> fail(frame.excessiveLoad()) }
+    }
+
+    # Counts what a frame that moves a message is worth.
+    repay: mut self, count: Int -> Unit {
+        larger(-maxSavings(), self.burden - count) => self.burden
+    }
+
+    # Counts a request that has cost the server work for nothing.
+    wasteOne: mut self -> Unit {
+        self.isServer -> unless { return }
+        self.waste + wasteCost() => self.waste
+        self.waste > maxWaste() -> if { self -> fail(frame.excessiveLoad()) }
+    }
+}
+
+codeOf error: frame.Error -> UInt64 => error -> when {
+    Size { frame.frameSizeError() }
+    Padding { frame.protocolError() }
+}
+
+impl Core {
+    # ---- Received frames
+
+    # The next event that follows from the octets in `input`, or one for which nothing has
+    # to come from the peer: the program has left something when it read for the last time,
+    # or a request has room for content again. None when more octets are needed or the
+    # connection is over. The peer and the program take turns, so neither keeps the other
+    # waiting however much the program has to read and to write.
+    public next: mut self -> Option<Event> {
+        self.isOwnDue -> if {
+            self -> takeOwn => news
+            news -> when {
+                Some(_) { true }
+                None { false }
+            } => hasNews
+            hasNews -> if { news -> return }
+        }
+        true -> while {
+            (self.events -> len) > 0 -> if {
+                self.events -> take(0) => event
+                true => self.isOwnDue
+                Option<Event>.Some(event) -> return
+            }
+            self -> isOver -> if { self -> takeOwn -> return }
+            self.awaitsOpenable and (self -> canOpen) -> if {
+                false => self.awaitsOpenable
+                true => self.isOwnDue
+                Option<Event>.Some(Event.Openable) -> return
+            }
+            self -> canEnd -> if {
+                self.isServer -> unless { self.control -> frame.appendGoAway(0, 0) }
+                self -> end(self -> finished)
+            } else { self -> step -> unless { self -> takeOwn -> return } }
+        }
+        Option<Event>.None
+    }
+
+    # The next event for which nothing has to come from the peer. Reading and writing take
+    # turns as well.
+    takeOwn: mut self -> Option<Event> {
+        false => self.isOwnDue
+        self.isWritableDue -> if { self -> takeWritable } else { self -> takeUnread } => first
+        not self.isWritableDue => self.isWritableDue
+        first -> when {
+            Some(_) { true }
+            None { false }
+        } => hasNews
+        hasNews -> if { first -> return }
+        self.isWritableDue -> if { self -> takeWritable } else { self -> takeUnread }
+    }
+
+    # The next one of the requests that have room for content again. Those for which the
+    # program does not wait any more are only forgotten.
+    takeWritable: mut self -> Option<Event> {
+        (self.writable -> len) > 0 -> while {
+            self.writable -> take(0) => id
+            self -> placeOf(id) => place
+            place >= 0 -> if {
+                self -> takeOut(place) => current!
+                current!.awaitsWritable => isAwaited
+                false => current!.awaitsWritable
+                false => current!.isWritable
+                self -> putBack(place, current!)
+                isAwaited -> if { Option<Event>.Some(Event.Writable(id)) -> return }
+            }
+        }
+        Option<Event>.None
+    }
+
+    # The next one of the requests of which the program has left something. Those that it
+    # has read to the end after all, or of which it has learned in another way, are only
+    # forgotten.
+    takeUnread: mut self -> Option<Event> {
+        (self.unread -> len) > 0 -> while {
+            self.unread -> take(0) => id
+            self -> placeOf(id) => place
+            place >= 0 -> if {
+                self -> takeOut(place) => current!
+                current!.awaitsReadable and (current! -> hasNews) => isAwaited
+                isAwaited -> if { false => current!.awaitsReadable }
+                false => current!.isUnread
+                self -> putBack(place, current!)
+                isAwaited -> if { Option<Event>.Some(Event.Readable(id)) -> return }
+            }
+        }
+        Option<Event>.None
+    }
+
+    # Whether the owner has to look for input before `next` although that has an event,
+    # because the program goes on to read and to write. The peer must not wait for that.
+    public wantsInput: mut self -> Bool {
+        (self.unread -> len) == 0 and (self.writable -> len) == 0 => isIdle
+        isIdle or (self -> isOver) or (self -> hasFrame)
+            -> if { false -> return }
+        self -> compact
+        true
+    }
+
+    # Processes the frames that have arrived until `next` has an event of the peer or the
+    # end of the connection, or until an answer for the peer has to leave, so that a peer
+    # that reads owes nothing. False when more octets are needed before.
+    public absorb: mut self -> Bool {
+        true -> while {
+            (self.events -> len) > 0 or self.owed > 0 or (self -> isOver) or (self -> canEnd)
+                -> if { true -> return }
+            self.awaitsOpenable and (self -> canOpen) -> if { true -> return }
+            self -> step -> unless { false -> return }
+        }
+        false
+    }
+
+    # Whether the next frame has arrived completely.
+    hasFrame: self -> Bool {
+        (self.input -> len) - self.inputAt => available
+        available >= 9 -> unless { false -> return }
+        frame.header(self.input, self.inputAt) -> when {
+            Ok(header) { available >= 9 + header.length }
+            # `step` refuses it.
+            Err(_) { true }
+        }
+    }
+
+    canOpen: self -> Bool {
+        self.openStreams < self.limits.maxStreams and self.openStreams < self.peerStreams
+            and not self.isLeaving
+    }
+
+    # Whether the last request of a connection that ends is over.
+    canEnd: self -> Bool {
+        self.isLeaving and self.openStreams == 0 and (self.goAways == 2 or not self.isServer)
+    }
+
+    # Processes the next frame. False when it has not arrived completely.
+    step: mut self -> Bool {
+        self.isServer and self.prefaceAt < 24
+            -> if { self -> checkPreface -> unless { false -> return } }
+        (self.input -> len) - self.inputAt => available
+        available >= 9 -> unless {
+            self -> compact
+            false -> return
+        }
+        frame.header(self.input, self.inputAt) -> when {
+            Ok(value) { value }
+            Err(_) {
+                self -> fail(frame.frameSizeError())
+                true -> return
+            }
+        } => header
+        available >= 9 + header.length -> unless {
+            self -> compact
+            false -> return
+        }
+        self.inputAt => at
+        at + 9 + header.length => self.inputAt
+        self -> process(header, at)
+        true
+    }
+
+    # Moves the octets of an incomplete frame to the start.
+    compact: mut self -> Unit {
+        self.inputAt == 0 -> if { return }
+        [UInt8; ~] => rest!
+        append(rest!, self.input, self.inputAt, self.input -> len)
+        rest! => self.input
+        0 => self.inputAt
+    }
+
+    # False when more of the preface has to come, or when it is wrong.
+    checkPreface: mut self -> Bool {
+        frame.preface() => expected
+        self.prefaceAt < 24 and self.inputAt < (self.input -> len)
+            -> while {
+                self.input[self.inputAt] == (expected -> byte(UIntSize(self.prefaceAt)))
+                    -> unless {
+                        self -> fail(frame.protocolError())
+                        false -> return
+                    }
+                self.prefaceAt + 1 => self.prefaceAt
+                self.inputAt + 1 => self.inputAt
+            }
+        self.prefaceAt == 24
+    }
+
+    # The frame with this header begins at `at` of the input.
+    process: mut self, header: frame.Header, at: Int -> Unit {
+        # Nothing may come between the parts of a section, and SETTINGS come first.
+        self.blockId > 0 and (header.kind != 9 or header.id != self.blockId) => isInterrupted
+        not self.hasSettings and (header.kind != 4 or (header -> has(1))) => isEarly
+        isInterrupted or isEarly -> if {
+            self -> fail(frame.protocolError())
+            return
+        }
+        header.kind -> when {
+            == 0 { self -> onData(header, at) }
+            == 1 { self -> onHeaders(header, at) }
+            == 2 { self -> onPriority(header) }
+            == 3 { self -> onReset(header, at) }
+            == 4 { self -> onSettings(header, at) }
+            # Push is disabled in the SETTINGS of this side, and a client has none.
+            == 5 { self -> fail(frame.protocolError()) }
+            == 6 { self -> onPing(header, at) }
+            == 7 { self -> onGoAway(header, at) }
+            == 8 { self -> onWindow(header, at) }
+            == 9 { self -> onContinuation(header, at) }
+            else { self -> bear(header.length) }
+        }
+    }
+
+    onPriority: mut self, header: frame.Header -> Unit {
+        header.id > 0 -> unless {
+            self -> fail(frame.protocolError())
+            return
+        }
+        header.length == 5 -> unless {
+            self -> fail(frame.frameSizeError())
+            return
+        }
+        self -> bear(header.length)
+    }
+
+    # Whether the peer may send a frame for this stream. An even number belongs to a
+    # server, and nothing can come for a stream that has not begun. A stream of a client
+    # begins when its head leaves.
+    knows: mut self, number: Int -> Bool {
+        self.isServer -> if { self.highest } else { self.begun } => last
+        number % 2 == 1 and number <= last -> if { true -> return }
+        self -> fail(frame.protocolError())
+        false
+    }
+
+    onHeaders: mut self, header: frame.Header, at: Int -> Unit {
+        header.id % 2 == 1 -> unless {
+            self -> fail(frame.protocolError())
+            return
+        }
+        self.isServer or (self -> knows(header.id)) -> unless { return }
+        header -> payload(self.input, at) -> when {
+            Ok(value) { value }
+            Err(error) {
+                self -> fail(codeOf(error))
+                return
+            }
+        } => span
+        header.id => self.blockId
+        true => self.hasArrived
+        header -> has(1) => self.blockEnds
+        append(self.encoded, self.input, span.start, span.end)
+        header -> has(4) -> if { self -> onSection }
+    }
+
+    onContinuation: mut self, header: frame.Header, at: Int -> Unit {
+        self.blockId > 0 -> unless {
+            self -> fail(frame.protocolError())
+            return
+        }
+        self -> bear(0)
+        header.length <= blockLimit(self.fields) - (self.encoded -> len)
+            -> unless { self -> fail(frame.excessiveLoad()) }
+        self -> isOver -> if { return }
+        header.length > 0 -> if { true => self.hasArrived }
+        append(self.encoded, self.input, at + 9, at + 9 + header.length)
+        header -> has(4) -> if { self -> onSection }
+    }
+
+    # A section is complete. It has to be decoded also when nobody wants it, because
+    # later ones can refer to its fields.
+    onSection: mut self -> Unit {
+        self.blockId => number
+        0 => self.blockId
+        self.decoder -> decode(self.encoded) => result
+        [UInt8; ~] => self.encoded
+        result -> when {
+            Ok(section) { self -> onFields(number, section) }
+            Err(error) => error -> when {
+                TooLarge { self -> onLargeSection(number) }
+                Invalid { self -> fail(frame.compressionError()) }
+                Excessive { self -> fail(frame.excessiveLoad()) }
+            }
+        }
+    }
+
+    onFields: mut self, number: Int, section: move qpack.Section -> Unit {
+        self -> placeOfStream(number) => place
+        place >= 0 -> if {
+            self.exchanges[place] -> awaitsHead
+                -> if { self -> onReply(place, section) } else { self -> onTrailers(place, section) }
+            return
+        }
+        self -> begins(number) -> unless { return }
+        message.request(section) -> when {
+            Ok(request) { self -> onRequest(number, request) }
+            Err(_) { self -> refuseMalformed(number) }
+        }
+    }
+
+    # Whether a head begins a request that the server takes.
+    begins: mut self, number: Int -> Bool {
+        self.isServer and number > self.highest -> unless {
+            self -> onLateHead(number)
+            false -> return
+        }
+        number => self.highest
+        self.goAways == 2 -> if {
+            self -> bear(0)
+            false -> return
+        }
+        self.openStreams < self.limits.maxStreams -> unless {
+            self.isAcknowledged or self.earlyRefusals >= freeRefusals()
+                -> if { self -> wasteOne } else { self.earlyRefusals + 1 => self.earlyRefusals }
+            self -> firstWindow => window
+            self -> refuse(number, frame.requestRejected(), window)
+            false -> return
+        }
+        number => self.accepted
+        true
+    }
+
+    # A head for a stream without a request. A client has begun all of them, but the
+    # number of a new request cannot be below an earlier one (RFC 9113 section 5.1.1).
+    onLateHead: mut self, number: Int -> Unit {
+        self -> knows(number) -> unless { return }
+        self -> excuses(number) -> if {
+            self -> bear(0)
+            return
+        }
+        self.isServer
+            -> if { self -> fail(frame.protocolError()) } else { self -> refuse(number, frame.streamClosed(), 0) }
+    }
+
+    onRequest: mut self, number: Int, request: move message.Request -> Unit {
+        message.contentCheck(request.contentLength) => check
+        self.blockEnds and not (check -> finish -> isRight)
+            -> if {
+                self -> refuseMalformed(number)
+                return
+            }
+        self -> repay(usefulPay())
+        self -> admit(number) => place
+        self -> takeOut(place) => current!
+        true => current!.hasBegun
+        check => current!.check
+        (request -> methodText) == "HEAD" => current!.isHead
+        (request -> methodText) == "CONNECT" => current!.isConnect
+        self.blockEnds => current!.hasEnded
+        (request -> expectsContinue) and not self.blockEnds => current!.expectsContinue
+        Phase.Content => current!.phase
+        current!.id => id
+        self -> putBack(place, current!)
+        self.events -> push(Event.Request(Request { id: id, head: request }))
+    }
+
+    # The program never learns of such a request. RFC 9113 section 8.1.1 lets a server
+    # answer before the error.
+    refuseMalformed: mut self, number: Int -> Unit {
+        self -> ownSection(400) => section
+        [UInt8; ~] => encoded!
+        encoded! -> hpack.appendBlock(section)
+        self.control -> frame.appendFields(number, encoded!, true)
+        self -> wasteOne
+        self.blockEnds -> if { 0 } else { self -> firstWindow } => window
+        self -> refuse(number, frame.protocolError(), window)
+    }
+
+    # The head of a response without content that this side gives itself.
+    ownSection: self, status: Int -> qpack.Section {
+        message.response("", status, Option<UInt64>.Some(0)) -> when {
+            Ok(value) { value }
+            Err(_) { qpack.empty() -> return }
+        } => writer
+        writer -> finish -> when {
+            Ok(value) { value }
+            Err(_) { qpack.empty() -> return }
+        } => head
+        self -> datedSection(head)
+    }
+
+    # Adds the date that a final head has to have (RFC 9110 section 6.6.1).
+    datedSection: self, head: ref message.ResponseHead -> qpack.Section {
+        fieldsOf(head.section) => section!
+        head.hasDate or head.status < 200 or (self.date -> len) == 0
+            -> unless {
+                self.date -> file.borrowBytes => source
+                source -> slice(0, source -> len) => value
+                section! -> field("date", value) => added
+            }
+        section!
+    }
+
+    # A section above the limits. The table is still right, so only its stream ends.
+    onLargeSection: mut self, number: Int -> Unit {
+        self.burden + self.decoder.excess => self.burden
+        self -> bear(0)
+        self -> isOver -> if { return }
+        self -> placeOfStream(number) => known
+        known >= 0 -> if {
+            (self.exchanges[known] -> isDraining) and self.blockEnds
+                -> if { self -> endReceiving(known) } else { self -> reject(known, frame.excessiveLoad(), Cause.TooLarge) }
+            return
+        }
+        self -> begins(number) -> unless { return }
+        self -> ownSection(431) => section
+        self -> admit(number) => place
+        self -> takeOut(place) => current!
+        true => current!.hasBegun
+        self.blockEnds => current!.hasEnded
+        self.blockEnds -> if { Phase.Over } else { Phase.Drain } => current!.phase
+        current! -> addHead(section, true)
+        Stage.Finishing => current!.stage
+        self.blockEnds -> unless { self -> beginDiscard(current!) }
+        self -> putBack(place, current!)
+        true => self.isDirty
+    }
+
+    onReply: mut self, place: Int, section: move qpack.Section -> Unit {
+        self.exchanges[place].isHead => isHead
+        self.exchanges[place].isConnect => isConnect
+        self.exchanges[place].interimSize + (section -> size) => interimSize
+        message.reply(section, isHead, isConnect) -> when {
+            Ok(value) { value }
+            Err(_) {
+                self -> reject(place, frame.protocolError(), Cause.Malformed)
+                return
+            }
+        } => reply
+        self -> repay(usefulPay())
+        reply.info.status < 200 => isInterim
+        self.exchanges[place].interims >= self.maxInterim => isOneMore
+        # They wait until the program takes them.
+        isInterim and (isOneMore or interimSize > UInt64(self.fields.maxSectionBytes))
+            -> if {
+                self -> reject(place, frame.excessiveLoad(), Cause.TooLarge)
+                return
+            }
+        isInterim -> if { Option<UInt64>.None } else { reply.info.bodyLength } => bodyLength
+        message.contentCheck(bodyLength) => check
+        check -> finish -> isRight => isComplete
+        self.blockEnds and (isInterim or not isComplete)
+            -> if {
+                self -> reject(place, frame.protocolError(), Cause.Malformed)
+                return
+            }
+        self -> takeOut(place) => current!
+        true => current!.hasReply
+        0 => current!.waited
+        current!.id => id
+        isInterim -> if {
+            current!.interims + 1 => current!.interims
+            interimSize => current!.interimSize
+            self -> putBack(place, current!)
+            self.events -> push(Event.Interim(Reply { id: id, head: reply }))
+            return
+        }
+        check => current!.check
+        reply.info.tunnel => current!.isTunnel
+        Phase.Content => current!.phase
+        self.blockEnds => current!.hasEnded
+        # A refused tunnel has no content, and nobody else ends this side.
+        isConnect and not reply.info.tunnel and (current! -> isSending)
+            -> if {
+                current! -> finishSending
+                true => self.isDirty
+            }
+        self -> settle(current!)
+        self.events -> push(Event.Reply(Reply { id: id, head: reply }))
+        self.blockEnds -> if { self -> tellReadable(current!) }
+        self -> putBack(place, current!)
+    }
+
+    # Only a trailer section can follow the head, and not in a tunnel (RFC 9113
+    # section 8.5).
+    onTrailers: mut self, place: Int, section: move qpack.Section -> Unit {
+        self.exchanges[place].hasEnded -> if {
+            self -> reject(place, frame.streamClosed(), Cause.Malformed)
+            return
+        }
+        self.exchanges[place] -> isDraining -> if {
+            self.blockEnds -> if { self -> endReceiving(place) } else { self -> bear(0) }
+            return
+        }
+        self.exchanges[place].isTunnel or (self.isServer and self.exchanges[place].isConnect) => isTunnel
+        self.exchanges[place].check -> finish -> isRight => isComplete
+        not isTunnel and self.blockEnds and isComplete => isAllowed
+        message.trailers(section) => result
+        result -> when {
+            Ok(trailers) {
+                isAllowed -> if {
+                    self -> repay(usefulPay())
+                    self -> takeOut(place) => current!
+                    current!.trailers -> push(trailers)
+                    self -> putBack(place, current!)
+                    self -> endReceiving(place)
+                    return
+                }
+            }
+            Err(_) {}
+        }
+        self -> reject(place, frame.protocolError(), Cause.Malformed)
+    }
+
+    # The peer has ended its side.
+    endReceiving: mut self, place: Int -> Unit {
+        self -> takeOut(place) => current!
+        true => current!.hasEnded
+        current! -> isDraining -> if {
+            Phase.Over => current!.phase
+            never() => current!.discardEnd
+        }
+        self -> tellReadable(current!)
+        self -> settle(current!)
+        self -> putBack(place, current!)
+    }
+
+    tellReadable: mut self, current: mut Exchange -> Unit {
+        current.awaitsReadable -> unless { return }
+        false => current.awaitsReadable
+        self.events -> push(Event.Readable(current.id))
+    }
+
+    onData: mut self, header: frame.Header, at: Int -> Unit {
+        header.id => number
+        self -> knows(number) -> unless { return }
+        header -> payload(self.input, at) -> when {
+            Ok(value) { value }
+            Err(error) {
+                self -> fail(codeOf(error))
+                return
+            }
+        } => span
+        header.length <= self.window -> unless {
+            self -> fail(frame.flowControlError())
+            return
+        }
+        self.window - header.length => self.window
+        span.end > span.start -> if { true => self.hasArrived }
+        self -> placeOfStream(number) => place
+        place >= 0 -> unless {
+            self.freed + header.length => self.freed
+            self -> excuses(number) => isExcused
+            isExcused -> unless { self -> refuse(number, frame.streamClosed(), 0) }
+            isExcused and span.end > span.start and UInt64(header.length) <= self.strays
+                -> if { self.strays - UInt64(header.length) => self.strays } else { self -> bear(0) }
+            return
+        }
+        self -> checkData(place, header.length) => code
+        code == 0 -> unless {
+            self.freed + header.length => self.freed
+            self -> reject(place, code, Cause.Malformed)
+            return
+        }
+        span.end - span.start => count
+        header -> has(1) => isLast
+        self -> takeOut(place) => current!
+        current!.window - header.length => current!.window
+        # Padding is used up at once, also when no content comes with it that the program
+        # reads.
+        header.length - count => padding
+        self.freed + padding => self.freed
+        current!.freed + padding => current!.freed
+        padding > 0 and (current! -> grantsWindow(self.limits.streamWindow))
+            -> if { true => self.isDirty }
+        current!.check -> add(count) -> isRight => fits
+        current!.check -> finish -> isRight => isComplete
+        fits and (isComplete or not isLast) => isAllowed
+        isAllowed -> unless {
+            self.freed + count => self.freed
+            self -> putBack(place, current!)
+            self -> reject(place, frame.protocolError(), Cause.Malformed)
+            return
+        }
+        count > 0 -> if {
+            0 => current!.waited
+            current! -> isDraining -> if { self -> discard(current!, count) } else {
+                self -> repay(usefulPay() + count)
+                current!.content -> add(self.input, span.start, span.end)
+                self -> tellReadable(current!)
+            }
+        }
+        self -> putBack(place, current!)
+        isLast -> if { self -> endReceiving(place) } else {
+            count == 0 -> if { self -> bear(header.length) }
+        }
+    }
+
+    # The error code for a DATA frame that is wrong whatever its content is, or 0.
+    checkData: self, place: Int, length: Int -> UInt64 {
+        self.exchanges[place].hasEnded -> if { frame.streamClosed() -> return }
+        length > self.exchanges[place].window -> if { frame.flowControlError() -> return }
+        self.exchanges[place] -> awaitsHead -> if { frame.protocolError() -> return }
+        frame.noError()
+    }
+
+    # Content after the end of the response. The peer may finish sending it, because some
+    # clients read the response only then, but not without a limit.
+    discard: mut self, current: mut Exchange, count: Int -> Unit {
+        self.freed + count => self.freed
+        current.discarded + UInt64(count) => current.discarded
+        current.discarded > discardLimit() -> if {
+            self -> stopPeer(current)
+            return
+        }
+        current.freed + count => current.freed
+        true => self.isDirty
+    }
+
+    beginDiscard: mut self, current: mut Exchange -> Unit {
+        # The next `tick` sets the time.
+        0 => current.discardEnd
+        0 => self.nextEnd
+    }
+
+    # Asks the peer to send nothing more, as soon as the response has left (RFC 9113
+    # section 8.1).
+    stopPeer: mut self, current: mut Exchange -> Unit {
+        never() => current.discardEnd
+        true => current.asksToStop
+        current -> hasSent -> if { self -> reset(current, frame.noError()) }
+    }
+
+    onReset: mut self, header: frame.Header, at: Int -> Unit {
+        self -> knows(header.id) -> unless { return }
+        header.length == 4 -> unless {
+            self -> fail(frame.frameSizeError())
+            return
+        }
+        self -> placeOfStream(header.id) => place
+        place >= 0 -> unless {
+            self -> bear(header.length)
+            return
+        }
+        UInt64(frame.readWord(self.input, at + 9)) => code
+        self.exchanges[place] -> hasSent => isUseful
+        self -> takeOut(place) => current!
+        self.isServer or not current!.hasEnded
+            -> if {
+                # The server has not begun to work on it (RFC 9113 section 8.7).
+                code == frame.requestRejected() and not current!.hasReply and not self.isServer
+                    -> if { Cause.Unprocessed } else { Cause.Reset(code) } => cause
+                self -> report(current!, cause)
+                self -> forget(current!)
+            } else { self -> dropRequest(current!) }
+        self -> putBack(place, current!)
+        isUseful -> unless { self -> wasteOne }
+    }
+
+    onSettings: mut self, header: frame.Header, at: Int -> Unit {
+        header.id == 0 -> unless {
+            self -> fail(frame.protocolError())
+            return
+        }
+        header -> has(1) -> if {
+            header.length > 0 -> if { self -> fail(frame.frameSizeError()) }
+            self.isAcknowledged -> if { self -> fail(frame.protocolError()) }
+            true => self.isAcknowledged
+            return
+        }
+        header.length % 6 == 0 -> unless {
+            self -> fail(frame.frameSizeError())
+            return
+        }
+        0 => offset!
+        offset! < header.length -> while {
+            at + 9 + offset! => entry
+            Int(self.input[entry]) * 256 + Int(self.input[entry + 1]) => key
+            frame.readWord(self.input, entry + 2) => value
+            self -> set(key, value) => code
+            code == 0 -> unless {
+                self -> fail(code)
+                return
+            }
+            offset! + 6 => offset!
+        }
+        true => self.isDirty
+        self.control -> frame.appendHeader(0, 4, 1, 0)
+        self.hasSettings -> if {
+            self -> bear(header.length)
+            self -> owe
+        }
+        true => self.hasSettings
+    }
+
+    # Applies one setting and returns an error code or 0. Unknown ones are ignored.
+    set: mut self, key: Int, value: UInt32 -> UInt64 {
+        key -> when {
+            == 2 {
+                value > 1 or (value > 0 and not self.isServer)
+                    -> if { frame.protocolError() -> return }
+            }
+            == 3 {
+                value > 2_147_483_647 -> if { 2_147_483_647 } else { Int(value) } => self.peerStreams
+            }
+            == 4 {
+                value <= 2_147_483_647 and (self -> setInitialWindow(Int(value)))
+                    -> unless { frame.flowControlError() -> return }
+            }
+            == 5 {
+                value >= 16_384 and value <= 16_777_215
+                    -> unless { frame.protocolError() -> return }
+            }
+            == 6 { UInt64(value) => self.peerSection }
+            else {}
+        }
+        frame.noError()
+    }
+
+    # False when a window would get too large. The streams are looked at only when the
+    # bound for all of them says so.
+    setInitialWindow: mut self, value: Int -> Bool {
+        value > 2_147_483_647 - self.largestCredit -> if {
+            0 => self.largestCredit
+            0 => index!
+            index! < (self.entries -> len) -> while {
+                larger(self.largestCredit, self.exchanges[self.entries[index!].place].credit) => self.largestCredit
+                index! + 1 => index!
+            }
+        }
+        value <= 2_147_483_647 - self.largestCredit -> unless { false -> return }
+        value => self.initialWindow
+        true
+    }
+
+    onPing: mut self, header: frame.Header, at: Int -> Unit {
+        header.id == 0 -> unless {
+            self -> fail(frame.protocolError())
+            return
+        }
+        header.length == 8 -> unless {
+            self -> fail(frame.frameSizeError())
+            return
+        }
+        header -> has(1) -> unless {
+            self.control -> frame.appendHeader(8, 6, 1, 0)
+            append(self.control, self.input, at + 9, at + 17)
+            self -> bear(header.length)
+            self -> owe
+            return
+        }
+        # Both words of a PING of this side, see `appendPing`.
+        frame.readWord(self.input, at + 9) == 0 => isOwn
+        frame.readWord(self.input, at + 13) => mark
+        isOwn and mark == programMark() and self.isPinging
+            -> if {
+                false => self.isPinging
+                self.events -> push(Event.PingAck)
+                return
+            }
+        isOwn and mark == leavingMark() and self.goAways == 1
+            -> if {
+                self -> sendLastGoAway
+                return
+            }
+        self -> bear(header.length)
+    }
+
+    onGoAway: mut self, header: frame.Header, at: Int -> Unit {
+        header.id == 0 -> unless {
+            self -> fail(frame.protocolError())
+            return
+        }
+        header.length >= 8 -> unless {
+            self -> fail(frame.frameSizeError())
+            return
+        }
+        frame.readId(self.input, at + 9) => last
+        last <= self.peerLast -> unless {
+            self -> fail(frame.protocolError())
+            return
+        }
+        last => self.peerLast
+        UInt64(frame.readWord(self.input, at + 13)) => self.peerCode
+        self -> bear(header.length)
+        # The number of a client concerns pushed streams, and it may still send requests.
+        self.isServer or (self -> isOver) -> if { return }
+        # The first of two GOAWAY has the largest number, which permits every stream that
+        # has begun. No other one may begin now.
+        0 => index!
+        index! < (self.entries -> len) -> while {
+            self.entries[index!] => entry
+            entry.id > last or not self.exchanges[entry.place].hasBegun
+                -> if { self -> returnUnprocessed(entry.place) }
+            index! + 1 => index!
+        }
+        self.goAways == 0 -> if {
+            1 => self.goAways
+            true => self.isLeaving
+            self.events -> push(Event.GoAway)
+        }
+    }
+
+    # Gives a request back that the server does not process. One with a response was
+    # processed whatever the server says.
+    returnUnprocessed: mut self, place: Int -> Unit {
+        self.exchanges[place].hasReply or self.exchanges[place].isGone
+            -> if { return }
+        self -> takeOut(place) => current!
+        self -> report(current!, Cause.Unprocessed)
+        current!.hasBegun -> if { self -> remember(Int(current!.id.number), 0) }
+        self -> forget(current!)
+        self -> putBack(place, current!)
+    }
+
+    onWindow: mut self, header: frame.Header, at: Int -> Unit {
+        header.length == 4 -> unless {
+            self -> fail(frame.frameSizeError())
+            return
+        }
+        frame.readId(self.input, at + 9) => increment
+        increment > 0 and UInt64(increment) <= self.returnable
+            -> if { self.returnable - UInt64(increment) => self.returnable } else { self -> bear(header.length) }
+        self.openings + 1 => self.openings
+        header.id == 0 -> if {
+            increment == 0 -> if { self -> fail(frame.protocolError()) }
+            increment > 2_147_483_647 - self.credit
+                -> if { self -> fail(frame.flowControlError()) }
+            self -> isOver -> if { return }
+            self.credit + increment => self.credit
+            true => self.isDirty
+            return
+        }
+        self -> knows(header.id) -> unless { return }
+        self -> placeOfStream(header.id) => place
+        place < 0 or (self -> isOver) -> if { return }
+        self.initialWindow + self.exchanges[place].credit => present
+        increment == 0 or (present > 0 and increment > 2_147_483_647 - present)
+            -> if {
+                increment == 0 -> if { frame.protocolError() } else { frame.flowControlError() } => code
+                self -> reject(place, code, Cause.Malformed)
+                return
+            }
+        self -> takeOut(place) => current!
+        current!.credit + increment => current!.credit
+        larger(self.largestCredit, current!.credit) => self.largestCredit
+        0 => current!.waited
+        self -> putBack(place, current!)
+        true => self.isDirty
+    }
+}
+
+# The second word of the PING frames of this side. The first one is 0.
+programMark: -> UInt32 => 1
+
+leavingMark: -> UInt32 => 2
+
+appendPing output: mut [UInt8; ~], mark: UInt32 -> Unit {
+    output -> frame.appendHeader(8, 6, 0, 0)
+    output -> frame.appendWord(0)
+    output -> frame.appendWord(mark)
+}
+
+impl Core {
+    # ---- Output
+
+    # Whether `takeOutput` may have something. After the end only `control` leaves.
+    public hasOutput: self -> Bool {
+        (self.control -> len) > 0 or (not (self -> isOver) and (self.isDirty or (self -> grantsWindow)))
+    }
+
+    # Credit is given again once it is at least as much as the peer has left. So streams
+    # that the program does not read cannot stop the others while they leave a part of
+    # the window.
+    grantsWindow: self -> Bool => self.freed > 0 and self.freed >= self.window
+
+    # The next octets for the transport, or none. They leave completely before the next
+    # call. Frames without content come first, then the heads, then content of all
+    # streams in turn.
+    public takeOutput: mut self -> [UInt8; ~] {
+        [UInt8; ~] => batch!
+        append(batch!, self.control, 0, self.control -> len)
+        [UInt8; ~] => self.control
+        0 => self.owed
+        self -> isOver -> if { batch! -> return }
+        self -> grantsWindow -> if {
+            batch! -> frame.appendWindow(0, self.freed)
+            self.window + self.freed => self.window
+            0 => self.freed
+        }
+        self.isDirty -> if {
+            false => self.isDirty
+            self -> takeHeads(batch!)
+            self -> takeContent(batch!)
+        }
+        batch!
+    }
+
+    # The streams of a client that the server counts.
+    begunStreams: self -> Int {
+        0 => count!
+        0 => index!
+        index! < (self.entries -> len) -> while {
+            self.entries[index!].place => place
+            self.exchanges[place].isOpen and self.exchanges[place].hasBegun
+                -> if { count! + 1 => count! }
+            index! + 1 => index!
+        }
+        count!
+    }
+
+    # Heads in the order of the streams, as a client has to begin them, and the credit
+    # of streams that the program reads. The SETTINGS of the server can permit fewer
+    # streams than the client has taken requests for. The rest has to wait, because the
+    # acknowledgment has left already.
+    takeHeads: mut self, batch: mut [UInt8; ~] -> Unit {
+        self.isServer -> if { 0 } else { self -> begunStreams } => begun!
+        0 => index!
+        index! < (self.entries -> len) -> while {
+            (batch -> len) >= batchLimit() -> if {
+                true => self.isDirty
+                return
+            }
+            self.entries[index!].place => place
+            self.exchanges[place].freed > 0
+                and (self.exchanges[place] -> grantsWindow(self.limits.streamWindow)) => grants
+            self.exchanges[place].hasBegun => hasBegun
+            (self.exchanges[place].heads -> len) > 0 and (hasBegun or begun! < self.peerStreams) => leaves
+            grants or leaves
+                -> if {
+                    self -> takeOut(place) => current!
+                    grants -> if {
+                        batch -> frame.appendWindow(Int(current!.id.number), current!.freed)
+                        current!.window + current!.freed => current!.window
+                        0 => current!.freed
+                    }
+                    leaves -> if {
+                        hasBegun -> unless {
+                            begun! + 1 => begun!
+                            Int(current!.id.number) => self.begun
+                        }
+                        self -> takeHead(current!, batch)
+                    }
+                    self -> putBack(place, current!)
+                }
+            index! + 1 => index!
+        }
+    }
+
+    takeHead: mut self, current: mut Exchange, batch: mut [UInt8; ~] -> Unit {
+        append(batch, current.heads, 0, current.heads -> len)
+        [UInt8; ~] => current.heads
+        -1 => current.lastHead
+        true => current.hasBegun
+        0 => current.waited
+        current.endsWithHead -> if { self -> endSending(current, batch) }
+    }
+
+    # The end of the stream is part of the output.
+    endSending: mut self, current: mut Exchange, batch: mut [UInt8; ~] -> Unit {
+        Stage.Over => current.stage
+        current.asksToStop and current.isOpen and not current.hasEnded
+            -> if {
+                batch -> frame.appendReset(Int(current.id.number), UInt32(frame.noError()))
+                self -> remember(Int(current.id.number), current -> granted)
+                self -> forget(current)
+                return
+            }
+        self -> settle(current)
+    }
+
+    # One frame of each stream in turn, until the batch is full or nothing can leave.
+    takeContent: mut self, batch: mut [UInt8; ~] -> Unit {
+        true => isMoving!
+        isMoving! -> while {
+            false => isMoving!
+            self -> entryFrom(self.turn + 1) => first
+            self.entries -> len => count
+            0 => step!
+            step! < count -> while {
+                (batch -> len) >= batchLimit() -> if {
+                    true => self.isDirty
+                    return
+                }
+                self.entries[(first + step!) % count] => entry
+                self -> takePart(entry.place, batch) -> if {
+                    true => isMoving!
+                    entry.id => self.turn
+                }
+                step! + 1 => step!
+            }
+        }
+    }
+
+    # Whether a stream has content or its end to send, and may.
+    canMove: self, place: Int -> Bool {
+        (self.exchanges[place].heads -> len) == 0 and not self.exchanges[place].isGone
+            -> unless { false -> return }
+        (self.exchanges[place].queue -> length) > 0
+            -> if { self.credit > 0 and self.initialWindow + self.exchanges[place].credit > 0 -> return }
+        self.exchanges[place] -> isFinishing
+    }
+
+    # Adds one frame with content and the end of the stream when nothing follows. False
+    # when the stream cannot send now.
+    takePart: mut self, place: Int, batch: mut [UInt8; ~] -> Bool {
+        self -> canMove(place) -> unless { false -> return }
+        self -> takeOut(place) => current!
+        current!.queue -> length => waiting
+        smaller(self.credit, self.initialWindow + current!.credit) => window
+        smaller(waiting, smaller(window, partRoom(batch -> len))) => part
+        waiting > 0 -> if { part } else { 0 } => count
+        count < waiting and count == window => isCut
+        count == waiting and (current! -> isFinishing) => isLast
+        isLast and (current!.ending -> len) == 0 => endsHere
+        count > 0 or endsHere -> if {
+            endsHere -> if { UInt8(1) } else { UInt8(0) } => flags
+            batch -> frame.appendHeader(count, 0, flags, Int(current!.id.number))
+            current!.queue -> take(count, batch)
+        }
+        self.credit - count => self.credit
+        current!.credit - count => current!.credit
+        self.queued - UInt64(count) => self.queued
+        self.returnable + 2 * UInt64(count) => self.returnable
+        self.hasMoved or count > 0 => self.hasMoved
+        0 => current!.waited
+        isLast -> if {
+            endsHere -> unless {
+                batch -> frame.appendFields(Int(current!.id.number), current!.ending, true)
+                [UInt8; ~] => current!.ending
+            }
+            self -> endSending(current!, batch)
+        }
+        (current!.queue -> length) * 2 <= self.limits.streamSendBuffer => hasRoom
+        hasRoom and current!.awaitsWritable and not current!.isWritable
+            -> if {
+                true => current!.isWritable
+                self.writable -> push(current!.id)
+            }
+        self -> putBack(place, current!)
+        isCut -> if { count } else { usefulPay() + count } => worth
+        self -> repay(worth)
+        isCut -> if {
+            self.openings > 0
+                -> if { self.openings - 1 => self.openings } else { self -> bear(0) }
+        }
+        true
+    }
+}
+
+# The content for one DATA frame, so that it ends with a TLS record, unless hardly
+# anything of the record is left.
+partRoom length: Int -> Int {
+    recordLimit() - length % recordLimit() - 9 => room
+    room >= 128 -> if { room } else { recordLimit() - 9 }
+}
+
+impl Exchange {
+    # What the peer may still send.
+    granted: self -> Int => self.hasEnded -> if { 0 } else { self.window }
+
+    # Small steps of the program do not cause a frame each.
+    grantsWindow: self, window: Int -> Bool {
+        self.freed * 2 >= window and not self.hasEnded
+            and not self.asksToStop and not self.isGone
+    }
+}
+
+impl Core {
+    # ---- Time
+
+    # Sets the time and does what is due. The owner calls it before `next`.
+    public tick: mut self, now: UInt64 -> Unit {
+        self -> releaseAll
+        now > self.now -> if { now - self.now } else { UInt64(0) } => elapsed
+        now => self.now
+        earlier(elapsed, 1_000_000) * burdenPerMillisecond() => borne
+        self.burden > 0 -> if { larger(0, self.burden - Int(borne)) => self.burden }
+        earlier(self.waste, earlier(elapsed, 1_000_000) * wastePerMillisecond()) => forgiven
+        self.waste - forgiven => self.waste
+        self -> isOver -> if { return }
+        now >= self.endsAt -> if {
+            self -> stop
+            return
+        }
+        now >= self.lastGoAwayAt -> if { self -> sendLastGoAway }
+        now >= self.nextEnd -> if { self -> runEnds }
+    }
+
+    # The time at which `tick` or `sweep` has something to do again.
+    public due: self -> UInt64 {
+        self -> isOver -> if { never() -> return }
+        earlier(self.endsAt, earlier(self.lastGoAwayAt, self.nextEnd)) => end
+        (self.entries -> len) > 0 -> if { earlier(end, self.nextSweep) } else { end }
+    }
+
+    # Ends the connection without waiting for its requests.
+    public stop: mut self -> Unit {
+        self -> isOver -> if { return }
+        self.goAways < 2 -> if { self.control -> frame.appendGoAway(self.accepted, 0) }
+        self -> end(self -> finished)
+    }
+
+    # Asks the peers to stop that still send content which is discarded.
+    runEnds: mut self -> Unit {
+        never() => self.nextEnd
+        0 => index!
+        index! < (self.entries -> len) -> while {
+            self.entries[index!].place => place
+            self.exchanges[place].discardEnd => end
+            end <= self.now and not self.exchanges[place].isGone
+                -> if {
+                    self -> takeOut(place) => current!
+                    end == 0
+                        -> if { self.now + discardTime() => current!.discardEnd } else { self -> stopPeer(current!) }
+                    self -> putBack(place, current!)
+                }
+            earlier(self.nextEnd, self.exchanges[place].discardEnd) => self.nextEnd
+            index! + 1 => index!
+        }
+    }
+
+    # Whether the peer has kept a request waiting since the last sweep. One that waits for
+    # its turn or for the transport does not count, nor does one that waits for something
+    # that the peer cannot send now.
+    awaitsPeer: self, place: Int, isBlocked: Bool -> Bool {
+        self.exchanges[place].isGone or self.exchanges[place].isTunnel
+            -> if { false -> return }
+        # The server permits no request at all.
+        self.exchanges[place].hasBegun -> unless { self.peerStreams == 0 -> return }
+        (self.exchanges[place].heads -> len) == 0 and (self.exchanges[place].queue -> length) > 0
+            -> if {
+                self.initialWindow + self.exchanges[place].credit <= 0 => isShut
+                isShut or (self.credit <= 0 and not self.hasMoved and not isBlocked) -> return
+            }
+        self.exchanges[place] -> hasOutput -> if { false -> return }
+        # While content leaves, the peer may not have got yet what it has to answer. While
+        # it sends something for others it is not silent, and when the program has left so
+        # much that the window of the connection is used up it can send nothing.
+        isBlocked or self.hasMoved or self.hasArrived or self.window <= 0
+            -> if { false -> return }
+        # A server may wait for the whole request.
+        self.isServer or (self.exchanges[place] -> hasSent)
+            -> unless { false -> return }
+        (self.exchanges[place] -> awaitsHead)
+            or (self.exchanges[place].awaitsReadable and not (self.exchanges[place] -> hasNews))
+    }
+
+    # Ends the requests whose peer keeps this side waiting for too long, and returns
+    # whether there was one. The owner calls it only when it has given everything that
+    # has arrived to `next` and nothing can leave, so that the time that the program
+    # needs is not held against the peer. `isBlocked` tells whether the transport has not
+    # taken all of the last output. The owner has a limit of its own for that.
+    public sweep: mut self, isBlocked: Bool -> Bool {
+        self.now < self.nextSweep or (self -> isOver)
+            -> if { false -> return }
+        self.sweepPeriod < never()
+            -> if { self.now + self.sweepPeriod } else { never() } => self.nextSweep
+        false => hasEnded!
+        0 => index!
+        index! < (self.entries -> len) -> while {
+            self.entries[index!].place => place
+            self -> awaitsPeer(place, isBlocked)
+                -> if { self.exchanges[place].waited + 1 } else { 0 } => waited
+            waited == self.exchanges[place].waited -> unless {
+                self -> takeOut(place) => current!
+                waited => current!.waited
+                waited > sweepLimit() -> if {
+                    true => hasEnded!
+                    0 => current!.waited
+                    self -> abandon(current!, frame.requestCancelled(), Cause.Stalled)
+                }
+                self -> putBack(place, current!)
+            }
+            index! + 1 => index!
+        }
+        false => self.hasMoved
+        false => self.hasArrived
+        hasEnded!
+    }
+
+    # ---- For the program
+
+    # The number of requests that are not over.
+    public active: self -> Int => (self.entries -> len) - (self.leaving -> len)
+
+    public setDate: mut self, date: move [UInt8; ~] -> Unit {
+        date => self.date
+    }
+
+    # Begins no more requests and ends the connection after the last one, at the latest
+    # when the clock shows `endsAt`. A server first says so without a number, and refuses requests only
+    # when the client must have read it (RFC 9113 section 6.8).
+    public leave: mut self, endsAt: UInt64 -> Unit {
+        endsAt => self.endsAt
+        true => self.isLeaving
+        self.isServer and self.goAways == 0 and not (self -> isOver)
+            -> if {
+                1 => self.goAways
+                self.control -> frame.appendGoAway(2_147_483_647, 0)
+                appendPing(self.control, leavingMark())
+                self.now + leavingTime() => self.lastGoAwayAt
+            }
+    }
+
+    sendLastGoAway: mut self -> Unit {
+        never() => self.lastGoAwayAt
+        2 => self.goAways
+        self.control -> frame.appendGoAway(self.accepted, 0)
+    }
+
+    # False when an earlier PING was not answered yet or the connection is over.
+    public ping: mut self -> Bool {
+        self.isPinging or (self -> isOver) or self.hasInputEnded
+            -> if { false -> return }
+        true => self.isPinging
+        appendPing(self.control, programMark())
+        true
+    }
+
+    # Begins a request of a client. With `isComplete` nothing follows after `content`.
+    public request: mut self, head: ref message.RequestHead, content: [UInt8], isComplete: Bool -> Result<RequestId, Refusal> {
+        (self -> isOver) or self.hasInputEnded
+            -> if { Result<RequestId, Refusal>.Err(Refusal.Closed) -> return }
+        self.isLeaving or self.highest >= 2_147_483_647
+            -> if { Result<RequestId, Refusal>.Err(Refusal.Leaving) -> return }
+        head.sectionSize <= self.peerSection
+            -> unless { Result<RequestId, Refusal>.Err(Refusal.HeadTooLarge) -> return }
+        lengthOf(head.contentLength) => declared
+        isComplete -> if {
+            head.isConnect -> if { Result<RequestId, Refusal>.Err(Refusal.OutOfOrder) -> return }
+            declared == never() or declared == UInt64(content -> len)
+                -> unless { Result<RequestId, Refusal>.Err(Refusal.WrongLength) -> return }
+        }
+        self -> canOpen -> unless {
+            true => self.awaitsOpenable
+            Result<RequestId, Refusal>.Err(Refusal.Busy) -> return
+        }
+        self.highest + 2 => self.highest
+        self -> admit(self.highest) => place
+        self -> takeOut(place) => current!
+        head.isHead => current!.isHead
+        head.isConnect => current!.isConnect
+        declared => current!.remaining
+        Stage.Content => current!.stage
+        fieldsOf(head.section) => section
+        current! -> addHead(section, isComplete and (content -> len) == 0)
+        isComplete -> if {
+            current!.queue -> add(content, 0, content -> len)
+            self.queued + UInt64(content -> len) => self.queued
+            current! -> finishSending
+        }
+        current!.id => id
+        self -> putBack(place, current!)
+        true => self.isDirty
+        Result<RequestId, Refusal>.Ok(id)
+    }
+
+    # Whether a server can send a head for a request now.
+    checkHead: self, place: Int, head: ref message.ResponseHead -> Result<Unit, Refusal> {
+        place >= 0 -> unless { Result<Unit, Refusal>.Err(Refusal.Closed) -> return }
+        self.exchanges[place] -> awaitsAnswer
+            -> unless { Result<Unit, Refusal>.Err(Refusal.OutOfOrder) -> return }
+        # What a date adds: the name, 29 octets and 32.
+        head.hasDate or head.status < 200 -> if { UInt64(0) } else { UInt64(65) } => added
+        head.sectionSize + added <= self.peerSection
+            -> if { Result<Unit, Refusal>.Ok } else { Result<Unit, Refusal>.Err(Refusal.HeadTooLarge) }
+    }
+
+    # Sends the head of a response, whose content follows, or an interim one.
+    public answer: mut self, id: RequestId, head: ref message.ResponseHead -> Result<Unit, Refusal> {
+        self -> placeOf(id) => place
+        self -> checkHead(place, head)?
+        self -> datedSection(head) => section
+        self -> takeOut(place) => current!
+        head.status == 100 or head.status >= 200 -> if { false => current!.expectsContinue }
+        current! -> addHead(section, false)
+        head.status >= 200 -> if { self -> beginContent(current!, head) }
+        self -> putBack(place, current!)
+        true => self.isDirty
+        Result<Unit, Refusal>.Ok
+    }
+
+    beginContent: mut self, current: mut Exchange, head: ref message.ResponseHead -> Unit {
+        Stage.Content => current.stage
+        head.disposition -> when {
+            Send { not current.isHead }
+            Suppress { false }
+            Tunnel {
+                true => current.isTunnel
+                true
+            }
+        } => hasContent
+        not hasContent => current.isBare
+        hasContent -> if { lengthOf(head.contentLength) } else { never() } => current.remaining
+    }
+
+    # Sends a complete response. For HEAD and for a status without content the content
+    # is left out.
+    public respond: mut self, id: RequestId, head: ref message.ResponseHead, content: [UInt8] -> Result<Unit, Refusal> {
+        self -> placeOf(id) => place
+        self -> checkHead(place, head)?
+        head.status >= 200 -> unless { Result<Unit, Refusal>.Err(Refusal.OutOfOrder) -> return }
+        head.disposition -> when {
+            Suppress { false }
+            else { not self.exchanges[place].isHead }
+        } => hasContent
+        hasContent -> if { content -> len } else { 0 } => length
+        lengthOf(head.contentLength) => declared
+        hasContent and declared < never() and declared != UInt64(length)
+            -> if { Result<Unit, Refusal>.Err(Refusal.WrongLength) -> return }
+        self -> datedSection(head) => section
+        self -> takeOut(place) => current!
+        false => current!.expectsContinue
+        current! -> addHead(section, length == 0)
+        self -> beginContent(current!, head)
+        current!.queue -> add(content, 0, length)
+        self.queued + UInt64(length) => self.queued
+        self -> complete(current!)
+        self -> putBack(place, current!)
+        Result<Unit, Refusal>.Ok
+    }
+
+    # The program is done with sending. A server also gives up what was not read of the
+    # request.
+    complete: mut self, current: mut Exchange -> Unit {
+        current -> finishSending
+        true => self.isDirty
+        self.isServer and (current -> isReading) and not current.keepsContent
+            -> unless { return }
+        current -> dropContent => count
+        self.freed + count => self.freed
+        current.hasEnded -> if {
+            Phase.Over => current.phase
+            return
+        }
+        Phase.Drain => current.phase
+        # More than that is not worth waiting for.
+        (current.check -> missing) > discardLimit()
+            -> if { true => current.asksToStop } else {
+                current.freed + count => current.freed
+                self -> beginDiscard(current)
+            }
+    }
+
+    # Whether the program can write content.
+    checkContent: self, place: Int -> Result<Unit, Refusal> {
+        place >= 0 -> unless { Result<Unit, Refusal>.Err(Refusal.Closed) -> return }
+        self.exchanges[place].isUnwanted
+            -> if { Result<Unit, Refusal>.Err(Refusal.Unwanted) -> return }
+        # A tunnel begins with the response.
+        (self.exchanges[place] -> isSending)
+            and (self.exchanges[place].isTunnel or not self.exchanges[place].isConnect or self.isServer)
+            -> if { Result<Unit, Refusal>.Ok } else { Result<Unit, Refusal>.Err(Refusal.OutOfOrder) }
+    }
+
+    # Takes content[start ..] as far as there is room and returns how much. A Writable
+    # event follows when that is not everything. A response that cannot have content
+    # takes everything and sends nothing of it.
+    public write: mut self, id: RequestId, content: [UInt8], start: Int -> Result<Int, Refusal> {
+        self -> placeOf(id) => place
+        self -> checkContent(place)?
+        start >= 0 and start < (content -> len)
+            -> unless { Result<Int, Refusal>.Ok(0) -> return }
+        (content -> len) - start => left
+        self.exchanges[place].isBare -> if { Result<Int, Refusal>.Ok(left) -> return }
+        self.exchanges[place].remaining => remaining
+        UInt64(left) <= remaining -> unless { Result<Int, Refusal>.Err(Refusal.WrongLength) -> return }
+        smaller(left, self.exchanges[place] -> room(self.limits, self.queued)) => count
+        self -> takeOut(place) => current!
+        current!.queue -> add(content, start, start + count)
+        self.queued + UInt64(count) => self.queued
+        remaining < never()
+            -> if { remaining - UInt64(count) => current!.remaining }
+        count < left => current!.awaitsWritable
+        self -> putBack(place, current!)
+        true => self.isDirty
+        Result<Int, Refusal>.Ok(count)
+    }
+
+    # Ends the content, with a trailer section unless it is empty or the response cannot
+    # have content.
+    public finish: mut self, id: RequestId, trailers: ref message.TrailerWriter -> Result<Unit, Refusal> {
+        self -> placeOf(id) => place
+        self -> checkContent(place)?
+        (trailers -> sectionSize) > 0 and not self.exchanges[place].isBare => hasTrailers
+        hasTrailers and self.exchanges[place].isTunnel
+            -> if { Result<Unit, Refusal>.Err(Refusal.OutOfOrder) -> return }
+        hasTrailers and (trailers -> sectionSize) > self.peerSection
+            -> if { Result<Unit, Refusal>.Err(Refusal.HeadTooLarge) -> return }
+        self.exchanges[place].remaining => remaining
+        remaining == 0 or remaining == never()
+            -> unless { Result<Unit, Refusal>.Err(Refusal.WrongLength) -> return }
+        self -> takeOut(place) => current!
+        hasTrailers -> if {
+            trailers -> section => encoded
+            fieldsOf(encoded) => section
+            current!.ending -> hpack.appendBlock(section)
+        }
+        self -> complete(current!)
+        self -> putBack(place, current!)
+        Result<Unit, Refusal>.Ok
+    }
+
+    # Appends at most `maxBytes` octets of the content that has arrived. Unless the result
+    # is End, a Readable event follows as soon as there is something to read, also when
+    # that is the case already. A program without room, for which `maxBytes` is 0, gets
+    # Data(0) and no event for this call: it reads again when it has room.
+    public read: mut self, id: RequestId, output: mut [UInt8; ~], maxBytes: Int -> ReadResult {
+        self -> placeOf(id) => place
+        place >= 0 -> unless { ReadResult.Closed -> return }
+        self.exchanges[place].hasRead -> if { ReadResult.End -> return }
+        (self.exchanges[place] -> isReading) or (self.exchanges[place] -> awaitsHead)
+            -> unless { ReadResult.Closed -> return }
+        maxBytes > 0 -> unless { ReadResult.Data(0) -> return }
+        self -> takeOut(place) => current!
+        self -> readFrom(current!, output, maxBytes) => result
+        self -> putBack(place, current!)
+        result
+    }
+
+    readFrom: mut self, current: mut Exchange, output: mut [UInt8; ~], maxBytes: Int -> ReadResult {
+        current.content -> length => available
+        smaller(maxBytes, available) => count
+        # The program reads before it has got an event that says so.
+        (self.events -> len) > 0 -> if { self -> dropReadable(current.id) }
+        available > count or (count > 0 and current.hasEnded) => hasLeft
+        hasLeft and not current.isUnread -> if { self.unread -> push(current.id) }
+        current.isUnread and not hasLeft -> if { self -> dropUnread(current.id) }
+        hasLeft => current.isUnread
+        true => current.awaitsReadable
+        count > 0 -> if {
+            current.content -> take(count, output)
+            self.freed + count => self.freed
+            current.freed + count => current.freed
+            true => self.isDirty
+            ReadResult.Data(count) -> return
+        }
+        current.hasEnded -> if {
+            false => current.awaitsReadable
+            Phase.Over => current.phase
+            true => current.hasRead
+            self -> settle(current)
+            ReadResult.End -> return
+        }
+        current.expectsContinue -> if { self -> welcome(current) }
+        ReadResult.Pending
+    }
+
+    # Tells the client that its content is welcome (RFC 9110 section 10.1.1).
+    welcome: mut self, current: mut Exchange -> Unit {
+        false => current.expectsContinue
+        self -> interimSection(100) => section
+        current -> addHead(section, false)
+        true => self.isDirty
+    }
+
+    interimSection: self, status: Int -> qpack.Section {
+        qpack.empty() => section!
+        section! -> field(":status", "$status") => added
+        section!
+    }
+
+    # The trailer section after the end of the content. Only the first call returns it.
+    public trailers: mut self, id: RequestId -> Option<message.Fields> {
+        self -> placeOf(id) => place
+        place >= 0 and self.exchanges[place].hasRead and (self.exchanges[place].trailers -> len) > 0
+            -> unless { Option<message.Fields>.None -> return }
+        self -> takeOut(place) => current!
+        current!.trailers -> take(0) => trailers
+        self -> putBack(place, current!)
+        Option<message.Fields>.Some(trailers)
+    }
+
+    # Lets the program of a server read the content also after the end of the response.
+    public keepContent: mut self, id: RequestId -> Unit {
+        self -> placeOf(id) => place
+        place >= 0 -> unless { return }
+        self -> takeOut(place) => current!
+        true => current!.keepsContent
+        self -> putBack(place, current!)
+    }
+
+    # The program reads before it has got the event.
+    dropReadable: mut self, id: RequestId -> Unit {
+        0 => index!
+        index! < (self.events -> len) -> while {
+            self.events[index!] -> tellsReadable(id)
+                -> if { self.events -> take(index!) => event } else { index! + 1 => index! }
+        }
+    }
+
+    # The program has read what it had left. That is the newest one most of the time.
+    dropUnread: mut self, id: RequestId -> Unit {
+        self.unread -> len => index!
+        index! > 0 -> while {
+            index! - 1 => index!
+            self.unread[index!] -> isSame(id) -> if {
+                self.unread -> take(index!) => dropped
+                return
+            }
+        }
+    }
+
+    # Gives up a request in both directions. No event of it follows. A code that does not
+    # fit into a frame stands for a cancelled request.
+    public cancel: mut self, id: RequestId, code: UInt64 -> Unit {
+        self -> dropEvents(id)
+        self -> placeOf(id) => place
+        place >= 0 -> unless { return }
+        code <= 4_294_967_295
+            -> if { code } else { frame.requestCancelled() } => told
+        self -> takeOut(place) => current!
+        self -> reset(current!, told)
+        self -> putBack(place, current!)
+    }
+
+    dropEvents: mut self, id: RequestId -> Unit {
+        0 => index!
+        index! < (self.events -> len) -> while {
+            self.events[index!] -> concerns(id)
+                -> if { self.events -> take(index!) => event } else { index! + 1 => index! }
+        }
+    }
+}
+
+impl Event {
+    concerns: self, id: RequestId -> Bool => self -> when {
+        Request(request) { request.id -> isSame(id) }
+        Interim(reply) { reply.id -> isSame(id) }
+        Reply(reply) { reply.id -> isSame(id) }
+        Readable(other) { other -> isSame(id) }
+        Writable(other) { other -> isSame(id) }
+        Cancelled(cancellation) { cancellation.id -> isSame(id) }
+        else { false }
+    }
+
+    tellsReadable: self, id: RequestId -> Bool => self -> when {
+        Readable(other) { other -> isSame(id) }
+        else { false }
+    }
+}

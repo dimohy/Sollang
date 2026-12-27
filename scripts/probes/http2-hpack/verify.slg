@@ -1,0 +1,284 @@
+import std.net.http.http2.hpack as hpack
+import std.net.http.http3.qpack as fields
+
+# One connection. The encoder of python-hpack 4.2 produced the first three
+# blocks with Huffman coding, incremental indexing and then reuse of the table.
+limits: -> fields.Limits => fields.Limits { maxEncodedBytes: 16384, maxSectionBytes: 65536, maxFieldCount: 128 }
+
+request table: mut hpack.Decoder, bytes: [UInt8], method: Text, path: Text, count: Int -> Bool {
+    table -> decode(bytes) -> when {
+        Err(_) { false }
+        Ok(section) {
+            (section -> fieldCount) == count
+                and (section -> holds(section -> name(0), ":method"))
+                and (section -> holds(section -> value(0), method))
+                and (section -> holds(section -> value(2), path))
+                and (section -> holds(section -> name(count - 1), "x-session"))
+                and (section -> holds(section -> value(count - 1), "blue"))
+        }
+    }
+}
+
+# The number of fields, or -1 for Invalid, -2 for TooLarge and -3 for Excessive.
+outcome table: mut hpack.Decoder, bytes: [UInt8] -> Int => table -> decode(bytes) -> when {
+    Ok(section) { section -> fieldCount }
+    Err(error) => error -> when {
+        Invalid { -1 }
+        TooLarge { -2 }
+        Excessive { -3 }
+    }
+}
+
+literal output: mut [UInt8; ~], name: Text, count: Int, octet: UInt8, isIndexed: Bool -> Unit {
+    output -> push(isIndexed -> if { UInt8(64) } else { UInt8(0) })
+    output -> push(UInt8(name -> len))
+    UIntSize(0) => index!
+    index! < (name -> len) -> while {
+        output -> push(name -> byte(index!))
+        index! + 1 => index!
+    }
+    # Two or three octets hold every length up to 16,510.
+    output -> push(127)
+    count - 127 => rest
+    output -> push(UInt8(rest % 128 + 128))
+    output -> push(UInt8(rest / 128))
+    0 => written!
+    written! < count -> while {
+        output -> push(octet)
+        written! + 1 => written!
+    }
+}
+
+# A section above a limit is not delivered, but its entries go into the table, so the
+# next section can refer to them. The three limits are reached before, in and after a
+# line that is stored.
+skipped limits: fields.Limits -> Unit uses Console {
+    hpack.decoder(limits) => table!
+    [UInt8; ~] => large!
+    literal(large!, "a", 200, 'x', true)
+    literal(large!, "b", 300, 'y', false)
+    literal(large!, "c", 200, 'z', true)
+    outcome(table!, large!) => first
+    # The two stored lines, the newer one first.
+    [UInt8(190), 191] => both
+    [UInt8(192)] => third
+    outcome(table!, both) => known
+    outcome(table!, third) => unknown
+    "skipped=$first $known $unknown" -> println
+}
+
+# An entry that is too large for the table empties it, also in a skipped section.
+emptied: -> Unit uses Console {
+    fields.Limits { maxEncodedBytes: 16384, maxSectionBytes: 1_000, maxFieldCount: 128 } => limits
+    hpack.decoder(limits) => table!
+    [UInt8(64), 1, 'a', 1, 'b'] => short
+    outcome(table!, short) => first
+    [UInt8; ~] => large!
+    literal(large!, "big", 5_000, 'x', true)
+    outcome(table!, large!) => second
+    [UInt8(190)] => reference
+    outcome(table!, reference) => third
+    "emptied=$first $second $third" -> println
+}
+
+# One octet each that names an entry of 4,000 octets, and lines that store it again. A
+# decoder that expands all of them does a thousand times the work of the sender.
+amplified: -> Unit uses Console {
+    fields.Limits { maxEncodedBytes: 65_536, maxSectionBytes: 8_192, maxFieldCount: 128 } => limits
+    [UInt8; ~] => bomb!
+    literal(bomb!, "a", 4_000, 'x', true)
+    0 => index!
+    index! < 30_000 -> while {
+        bomb! -> push(190)
+        index! + 1 => index!
+    }
+    hpack.decoder(limits) => plain!
+    outcome(plain!, bomb!) => first
+    # A name of 3,000 octets, which every following line stores again.
+    repeated(1_000) => entry
+    hpack.decoder(limits) => stored!
+    outcome(stored!, entry) => second
+    "amplified=$first $second" -> println
+}
+
+# How much of the work a skipped section has not paid for with its own length. The owner
+# of the connection adds this up. Lines of 3,000 octets that are all sent explain what
+# they store. In the other section the first two lines fit, and 39 others store 3,002
+# octets each, because each text ends with a zero. These are 117,078 octets less twice
+# the 3,085 octets of the section.
+excess: -> Unit uses Console {
+    fields.Limits { maxEncodedBytes: 65_536, maxSectionBytes: 8_192, maxFieldCount: 128 } => limits
+    hpack.decoder(limits) => table!
+    [UInt8; ~] => sent!
+    0 => index!
+    index! < 10 -> while {
+        literal(sent!, "a", 3_000, 'x', true)
+        index! + 1 => index!
+    }
+    outcome(table!, sent!) => first
+    table!.excess => explained
+    repeated(40) => section
+    outcome(table!, section) => second
+    "excess=$first $explained $second $(table!.excess)" -> println
+}
+
+# A line with a name of 3,000 octets, and `count` lines of two octets that store it again.
+repeated count: Int -> [UInt8; ~] {
+    [UInt8(64), 127, 185, 22; ~] => section!
+    0 => index!
+    index! < 3_000 -> while {
+        section! -> push('n')
+        index! + 1 => index!
+    }
+    section! -> push(0)
+    0 => line!
+    line! < count -> while {
+        section! -> push(126)
+        section! -> push(0)
+        line! + 1 => line!
+    }
+    section!
+}
+
+# A browser may send each part of a cookie as a field (RFC 9113 section 8.2.3).
+crumbs: -> Unit uses Console {
+    [UInt8; ~] => many!
+    0 => index!
+    index! < 300 -> while {
+        [UInt8(0), 6, 'c', 'o', 'o', 'k', 'i', 'e', 3, 'a', '=', 'b'] => part
+        0 => at!
+        at! < (part -> len) -> while {
+            many! -> push(part[at!])
+            at! + 1 => at!
+        }
+        index! + 1 => index!
+    }
+    hpack.decoder(limits()) => table!
+    outcome(table!, many!) => first
+    [UInt8; ~] => others!
+    0 => count!
+    count! < 129 -> while {
+        others! -> push(130)
+        count! + 1 => count!
+    }
+    outcome(table!, others!) => second
+    "crumbs=$first $second" -> println
+}
+
+# Fields with credentials are literals that no intermediary may index.
+sensitive: -> Unit uses Console {
+    fields.empty() => section!
+    section! -> field("authorization", "abc") => first
+    section! -> field("cookie", "d") => second
+    section! -> field("x-user", "blue") => third
+    [UInt8; ~] => encoded!
+    encoded! -> hpack.appendBlock(section!)
+    # Static names 23 and 32, then a literal name.
+    "sensitive=$(encoded![1]) $(encoded![2]) $(encoded![7]) $(encoded![8]) $(encoded![11])" -> println
+}
+
+reject bytes: [UInt8], limits: fields.Limits -> Bool {
+    hpack.decoder(limits) => table!
+    table! -> decode(bytes) -> when {
+        Err(_) { true }
+        Ok(_) { false }
+    }
+}
+
+connection: -> Bool {
+    hpack.decoder(limits()) => table!
+    [UInt8(130), 135, 68, 132, 97, 54, 26, 191, 65, 134, 172, 165, 177, 116, 149, 9, 64, 135, 242, 178, 10, 132, 24, 245, 127, 131, 142, 139, 75] => first
+    [UInt8(130), 135, 192, 191, 190] => reused
+    [UInt8(131), 135, 68, 133, 96, 115, 12, 213, 127, 191] => changed
+    request(table!, first, "GET", "/trip", 5)
+        and request(table!, reused, "GET", "/trip", 5)
+        and request(table!, changed, "POST", "/again", 4)
+}
+
+# 128 metadata slots and 4,096 octets of circular storage both wrap here.
+rolling: -> Bool {
+    hpack.decoder(limits()) => table!
+    0 => index!
+    index! < 1500 -> while {
+        [UInt8(64), 1, 120, 2, UInt8(index! % 251), 90, 190] => encoded
+        table! -> decode(encoded) -> when {
+            Err(_) { false -> return }
+            Ok(section) {
+                (section -> fieldCount) == 2 and (section -> holds(section -> name(1), "x"))
+                    and section.octets[(section -> value(1)).start] == UInt8(index! % 251)
+                    -> unless { false -> return }
+            }
+        }
+        index! + 1 => index!
+    }
+    # A table-size update evicts every entry before the indexed field.
+    [UInt8(32), 190] => evicted
+    table! -> decode(evicted) -> when {
+        Ok(_) { false }
+        Err(_) { true }
+    }
+}
+
+encode: -> Bool {
+    fields.empty() => section!
+    section! -> field(":method", "GET") -> when {
+        Ok { true }
+        Err(_) { false }
+    } -> unless { false -> return }
+    section! -> field("x-user", "blue") -> when {
+        Ok { true }
+        Err(_) { false }
+    } -> unless { false -> return }
+    [UInt8; ~] => encoded!
+    encoded! -> hpack.appendBlock(section!)
+    hpack.decoder(limits()) => table!
+    table! -> decode(encoded!) -> when {
+        Err(_) { false }
+        Ok(decoded) {
+            (decoded -> fieldCount) == 2 and (decoded -> holds(decoded -> value(0), "GET"))
+                and (decoded -> holds(decoded -> name(1), "x-user"))
+                and (decoded -> holds(decoded -> value(1), "blue"))
+        }
+    }
+}
+
+invalid: -> Bool {
+    [UInt8(128)] => zero
+    [UInt8(190)] => missing
+    [UInt8(130), 32] => lateUpdate
+    [UInt8(63), 226, 31] => largeTable
+    [UInt8(64), 2, 120] => truncated
+    [UInt8(1), 129, 255] => padding
+    [UInt8(255), 255, 255, 255, 255, 255, 0] => overflow
+    reject(zero, limits()) and reject(missing, limits()) and reject(lateUpdate, limits())
+        and reject(largeTable, limits()) and reject(truncated, limits()) and reject(padding, limits())
+        and reject(overflow, limits())
+}
+
+bounded: -> Bool {
+    [UInt8(130)] => line
+    fields.Limits { maxEncodedBytes: 0, maxSectionBytes: 42, maxFieldCount: 1 } => encoded
+    fields.Limits { maxEncodedBytes: 1, maxSectionBytes: 41, maxFieldCount: 1 } => decoded
+    fields.Limits { maxEncodedBytes: 1, maxSectionBytes: 42, maxFieldCount: 0 } => count
+    fields.Limits { maxEncodedBytes: 1, maxSectionBytes: 42, maxFieldCount: 1 } => exact
+    reject(line, encoded) and reject(line, decoded) and reject(line, count) and not reject(line, exact)
+}
+
+main {
+    "connection=$(connection())" -> println
+    "rolling=$(rolling())" -> println
+    "encode=$(encode())" -> println
+    "invalid=$(invalid())" -> println
+    "bounded=$(bounded())" -> println
+    fields.Limits { maxEncodedBytes: 16384, maxSectionBytes: 65536, maxFieldCount: 1 } => count
+    fields.Limits { maxEncodedBytes: 16384, maxSectionBytes: 500, maxFieldCount: 128 } => size
+    fields.Limits { maxEncodedBytes: 700, maxSectionBytes: 65536, maxFieldCount: 128 } => encoded
+    skipped(count)
+    skipped(size)
+    skipped(encoded)
+    emptied()
+    amplified()
+    excess()
+    crumbs()
+    sensitive()
+}

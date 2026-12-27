@@ -4902,6 +4902,244 @@ response is incomplete. `Server.shutdown(deadline)` stops accepting and returns 
 client gets a tenth of the time that is left to close, so the other responses keep
 theirs.
 
+## HTTP/2 Server
+
+`std.net.http.http2` serves one HTTP/2 connection (RFC 9113, RFC 7541) on a TLS stream
+that the program has accepted with `std.net.tls.stream`. `protocols()` is the ALPN list
+of a server that speaks only HTTP/2; with a longer list the program looks at
+`Stream.protocolIs` first. The next section has a listener for HTTP/1.1 and HTTP/2.
+`Options.accept(channel)` consumes the stream and returns a
+`Server` without waiting. A stream without the protocol `h2` gives `Local(120)`, which
+the client gets as an alert, and options outside their limits `InvalidOptions`; both
+close the stream. There is no push, extended CONNECT, priority among the responses, or
+HTTP/2 without TLS.
+
+`Server.next(control)` sends, receives and returns the next `Event`. No other call
+waits, and only `next` and `close` use the transport. So neither side can stop the
+other, and a slow request delays no other one. The news of the client and the events for
+which it has to do nothing, because a program has left content or has room to write
+again, take turns: a new request, a reset and PING wait for a few events at most, however
+much there is to read and to write. In one round `next` sends about 65,536 octets and
+takes up to as many, so that a client that gives credit in many small records holds up
+nothing that it sends after them. `TimedOut`, `Cancelled` and `Deadline` leave the
+connection usable. Everything that ends the connection makes the last event,
+`Stopped` with its reason: `Finished` after the last request, `Peer` or `Local` with the
+error code of the side that has ended it, `Stalled`, or `Transport` with the failure.
+Every later call of `next` returns `Closed`. `next` waits for one connection only. A
+program with several gives each of them a deadline in the past, which makes one round
+without waiting, until none has news, and then lets one of them wait for a few
+milliseconds. That is the longest delay for the others.
+
+A program answers requests as with `std.net.http.http3`. The events `Request`,
+`Readable`, `Writable` and `Cancelled` and the calls `respond`, `begin`, `write`,
+`finish`, `finishWith`, `read`, `trailers`, `keepContent`, `cancel` and `active` mean
+what the section HTTP/3 Server says, with the error codes of `std.net.http.http2.frame`.
+The heads and trailer sections are those of `std.net.http.http3.message`. A `RequestId`
+counts for its connection only. A request with a malformed head gets the status 400 and
+one with a header section above the limits in `fields` the status 431; the program
+learns of neither.
+
+`core.Limits` bounds what one client can make the server hold. A client may have
+`maxStreams` requests open, 100 by default; more are refused with REFUSED_STREAM, which
+says that they were not processed. It may send `streamWindow` octets of content for each
+request and `connectionWindow` for all of them ahead of the program, and gets credit for
+more as the program reads. A request whose content the program does not read keeps its
+part of the common window. After `Pending`, and after `Data` when there is more, `read`
+is followed by a `Readable` event, so the program can read once or as often as it wants
+for each event. Only a read of 0 octets returns `Data(0)` and asks for no event: a
+program without room reads again when it has some. The windows can be as small as one
+octet, which costs a round trip for each octet. `write` takes `streamSendBuffer` octets
+for each response and
+`connectionSendBuffer` for all of them ahead of the client, but 16,384 for each one
+whatever the others hold. The defaults are 262,144 for one request and 1,048,576 for the
+connection.
+
+`stallTimeout`, 60 seconds by default, limits how long a request waits for its client:
+for the next piece of content that the program wants, and for room for more of the
+response. The time that the program needs does not count, nor does the time in which the
+client sends or takes something of other requests, or can send nothing because the
+program does not read them. Only a client that takes other responses but gives one no
+room keeps that one waiting. A tunnel has no such limit. A client that takes nothing of
+the whole connection for so long loses it. The transport tells progress only in steps that
+can be larger than 100,000 octets, so a short time also ends slow connections that still
+move. A client that keeps the server busy without a use loses the connection with
+ENHANCE_YOUR_CALM: by requests that it resets or that are wrong, by frames that change
+nothing, or by questions whose answers it does not take. A client that reads slowly may
+give credit back in steps of any size, and what it has sent for a request before it
+learned that the server has given it up is no burden either.
+
+`ping()` asks whether the client is there, and `PingAck` tells that it has answered. It
+returns false while an earlier question is open. `shutdown(deadline)` accepts no more
+requests as soon as the client knows it, at the latest after two seconds. The connection
+ends after the last response, at the latest at the deadline. The server then waits up to
+30 seconds, but not beyond the deadline and only 5 seconds without a sign of the client,
+until the client closes, because an earlier close can destroy what it has not read yet.
+`close()` ends the connection at once, and open requests are lost.
+
+## HTTP/1.1 and HTTP/2 on One Port
+
+`std.net.http.negotiated_server` has one listener for both versions over TLS 1.3, and
+each client chooses with ALPN in the handshake (RFC 7301). `options(listener, identity,
+requestLimits)` returns the `Options`: the address, the TLS identity, the limits of a
+request head of HTTP/1.1, the `http2.Options`, and in `alpn` what happens to a client
+that names no protocol. `Options.listen()` returns the `Server`. Limits of HTTP/2 that
+are out of range give `InvalidOptions` there.
+
+The server selects `h2` when a client offers both, in whichever order, and `http/1.1`
+when it offers only that. A client that offers only other protocols gets the alert
+no_application_protocol. One without ALPN is served as HTTP/1.1, which is the default
+`AlpnPolicy.AllowAbsent`, or gets the same alert under `Require`. HTTP/2 without TLS and
+the change of a connection by `Upgrade` do not exist.
+
+`Server.accept(control)` returns a `Pending` as with the HTTPS server, and
+`Server.handshake(pending, control)` a `Connection`: `Http1` with a `Connection` of
+`std.net.http.secure_server`, or `Http2` with a `Server` of `std.net.http.http2`. From
+then on the rules of that module apply. The requests of the two have different
+interfaces. A client that then speaks the other version breaks the rules of the one that
+it has selected: HTTP/1.1 answers the preface of HTTP/2 with 400, and HTTP/2 ends the
+connection with PROTOCOL_ERROR. The errors are those of `std.net.http.secure_server`.
+
+No call serves more than one connection, but `accept` and `handshake` only borrow the
+server. A program that serves several clients at the same time shares it among the
+callbacks of `parallel`, each of which repeats `accept`, `handshake` and the loop of the
+connection. In this sample, `single` and `multiplexed` are the loops of the two versions,
+`rules` has what they need, and `controlAfter` makes an `IoControl` whose deadline comes
+after some milliseconds. `scripts/probes/https-negotiation` has the whole program:
+
+```sollang
+# The handshake, and then the loop for the version that the client has chosen.
+talk pending: move secure.Pending, service: ref negotiated.Server, rules: ref Rules -> Unit uses Network, Random, Clock, Console {
+    controlAfter(rules.case.waitMillis) -> when {
+        Ok(value) { value }
+        Err(_) { return }
+    } => control
+    service -> handshake(pending, control) => outcome
+    outcome -> when {
+        Ok(value) { value }
+        Err(error) {
+            sayError("refused", error)
+            return
+        }
+    } => connection
+    connection -> when {
+        Http1(link) { single(rules, link) }
+        Http2(link) { multiplexed(rules, link) }
+    }
+}
+
+# Serves one client after the other until `end`, and returns their number.
+serve worker: Int, service: ref negotiated.Server, rules: ref Rules, end: client.IoControl -> Int uses Network, Random, Clock, Console {
+    0 => served!
+    true -> while {
+        service -> accept(end) -> when {
+            Ok(value) { value }
+            # The time is over, or the listener has failed.
+            Err(_) { served! -> return }
+        } => pending
+        talk(pending, service, rules)
+        served! + 1 => served!
+    }
+    served!
+}
+```
+
+```sollang
+workers -> parallel worker { worker -> serve(service, rules, end) } => served
+# No worker uses the server any more.
+service -> close
+```
+
+The callback has to be one call that starts with the item, and the other arguments have
+to be names. A callback of another form can compile as well, but it serves one client
+after the other, so a silent client stops all others until its deadline. The call has to
+return a value, such as the number of its connections: `parallel` returns the array of
+these results, which the program has to bind.
+
+There are as many connections at the same time as workers, for whose number `main` asks
+`limitParallelWorkers`. A client that is slow in the handshake or idle between two
+requests holds its worker until the deadline of the call that waits for it, so these
+deadlines decide how long the next client can wait when all workers are taken. One
+worker can also serve several connections of HTTP/2 in turns with `next`; HTTP/1.1 has
+no call that only looks.
+
+`shutdown(deadline)` stops accepting and returns the `Drain` of the HTTPS server, which
+finishes started responses of HTTP/1.1. A connection of HTTP/2 ends with its own
+`shutdown(deadline)`. `close()` only stops accepting.
+
+Both calls consume the server. The callbacks of `parallel` share it, so none of them may
+do that, and such a program stops accepting only when all callbacks have returned. Then
+no connection is left, and the `Drain` has nothing to finish. The `Drain` is for a
+program that holds several open connections in one worker. Nothing can stop a callback
+from outside, and a callback cannot change a value that another one reads. A worker
+learns that it should end from the clock, as with `end` in the sample, or from another
+socket. If it also looks there between two requests, it ends its connection itself:
+HTTP/2 with `shutdown(deadline)`, and HTTP/1.1 with a response in the mode `Close`.
+
+## HTTP/2 Client
+
+`std.net.http.http2.client` sends many requests at the same time over one TLS stream
+that the program has connected with `std.net.tls.stream` and `protocols()`.
+`options(authority)` names the server of all requests: a host, with a port unless it is
+443. The TLS stream has to have proven this host. `Options.connect(channel)` consumes
+the stream and returns a `Client` without waiting. An authority that no request can have
+and options outside their limits give `InvalidOptions` and a stream without `h2`
+`Local(120)`; both close the stream. The client opens no connections, keeps no pool,
+follows no redirects and repeats no request. Push is refused.
+
+`request(method, target, contentLength)` starts the head of a request and
+`tunnel(target)` that of a CONNECT request. `RequestWriter.field` adds fields, and
+`finish` returns the head. `send(head, content)` takes a complete request and copies its
+content, so large content belongs into `write`. `begin(head)` takes a request whose
+content follows with `write`; it ends with `finish` or `finishWith`, which every such
+request needs, whether its response has come or not, unless it is given up with
+`cancel(id, code)`. All of them return at once, and
+nothing leaves before the next call of `next`. `Busy` means that the server or
+`maxStreams` permits no further request now, and an `Openable` event follows. `Leaving`
+means that no request begins on this connection any more. `Unwanted` from `write` or
+`finish` means that the server wants no more content; its response still arrives.
+
+`next(control)` serves the connection as that of the server does. `Interim` has a
+response with a status from 100 to 199, after which another one follows, and `Reply` the
+response itself. `read` returns its content for every method and status, so the program
+reads each response until `End` or gives the request up with `cancel`, after which no
+event of this request comes. A code that does not fit into a frame counts as that of a
+cancelled request. After `Pending`, and after `Data` when there is more, a `Readable`
+event follows, so the program can read once or as often as it wants for each event, but
+not after a read of 0 octets.
+`trailers` returns the trailer section after `End`, once, until the next call of `next`.
+`Stopped` is the last event. A program that reads at `Reply` and once for each
+`Readable` has got every complete response before it, whoever has ended the connection,
+and what is left of a complete one can still be read afterwards.
+
+A request that ends early makes one `Cancelled` event, its last one. The cause
+`Unprocessed` says that the server has not processed the request, so any method may be
+sent again over another connection. A request of which nothing had left when the
+connection ended has this cause too. After `Disconnected` the server may have processed
+it. `Reset` has the error code of the server; 13 asks for HTTP/1.1 instead. `Malformed`
+stands for a response that breaks a rule of HTTP, and what was read of it must not be
+used. `TooLarge` stands for a head or trailer section above the limits in `fields`, for
+more than `maxInterim` interim responses, or for interim responses whose heads are
+larger than `fields.maxSectionBytes` together. By default a section has room for 65,536
+octets, of which each field counts 32 at least, and for all fields that fit into them.
+`GoAway` tells that the server takes no more requests. Those that it has begun go on,
+and the others end as `Unprocessed`, also those that have not left yet.
+
+At first the window of the connection has room for `maxStreams` times `streamWindow`
+octets, about 26 MB with the defaults, so a response that the program does not read
+stops no other one. A program that changes one of these numbers has to provide for that
+again. `stallTimeout`, `ping` and `close` work as for the server; the timeout limits the
+wait for room for the content of a request, and after the whole request was sent the
+wait for its response. So a program that needs a limit for one silent request beside
+busy ones cancels it by its own clock. `shutdown(deadline)` begins
+no more requests and ends the connection when the open ones are over, at the latest at
+the deadline.
+
+The two modules share parts without input or output. `std.net.http.http2.core` holds the
+rules of one connection for either side, `connection` joins them to a TLS stream and the
+clock, `frame` writes and checks frames, and `hpack` reads and writes field sections.
+The decoder keeps a table of 4,096 octets, and the encoder uses no dynamic table. No
+received octet stops the program in any of them.
+
 ## QUIC Server
 
 `std.net.quic.server` accepts QUIC version 1 and 2 connections (RFC 9000, RFC

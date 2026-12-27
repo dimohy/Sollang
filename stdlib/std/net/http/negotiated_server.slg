@@ -1,0 +1,155 @@
+namespace std.net.http.negotiated_server
+
+import std.net as net
+import std.net.http as http
+import std.net.http.client as client
+import std.net.http.http2 as http2
+import std.net.http.negotiated_server as model
+import std.net.http.secure_server as secure
+import std.net.socket as socket
+import std.net.tls.server as server
+import std.net.tls.stream as tls
+import std.time as time
+
+# One listener for HTTP/1.1 and HTTP/2. Each client chooses with ALPN in the handshake
+# of TLS 1.3 (RFC 7301), and the server prefers h2 when a client offers both. After
+# that a connection belongs to `std.net.http.secure_server` or `std.net.http.http2` and
+# has all the calls of its module. HTTP/2 without TLS and the Upgrade field of HTTP/1.1
+# do not exist here.
+#
+# The calls of a connection of HTTP/1.1 wait for its client, and `next` of HTTP/2 waits
+# for its own connection only. `accept` and `handshake` just borrow the server, so a
+# program that serves several clients at the same time shares it among parallel
+# callbacks, each of which repeats `accept`, `handshake` and the loop of the connection
+# and returns a value, such as the number of its connections:
+#
+#     workers -> parallel worker { worker -> serve(service, rules, end) } => served
+#
+# The callback has to be one call that starts with the item, and the other arguments have
+# to be names. A callback of another form can compile as well, but it serves one client
+# after the other. docs/SPEC.md has the whole sample.
+#
+# There are as many connections at the same time as workers, for whose number `main` asks
+# `limitParallelWorkers`. A client that is slow or idle holds one of them until the
+# deadline of the call that waits for it.
+#
+# `shutdown` and `close` consume the server. No callback may call them, because all share
+# it, so they come when all callbacks have returned. A worker learns from the clock or
+# from another socket that it should end.
+
+public struct Options {
+    public listener: socket.ListenOptions
+    public identity: server.Identity
+    # The limits of a request head of HTTP/1.1. Those of HTTP/2 are in `http2`.
+    public requestLimits: http.Limits
+    public http2: http2.Options
+    # What happens to a client that names no protocol. With `AllowAbsent` it is served as
+    # HTTP/1.1, with `Require` it gets the alert no_application_protocol. A client that
+    # names only other protocols gets this alert in any case.
+    public alpn: server.AlpnPolicy
+}
+
+public struct Server {
+    service: secure.Server
+    http1: secure.ConnectionOptions
+    http2: http2.Options
+}
+
+# A connection after the handshake, for the module of its protocol.
+public enum Connection {
+    Http1(secure.Connection)
+    Http2(http2.Server)
+}
+
+# The usual limits of HTTP/2, and HTTP/1.1 for a client that names no protocol.
+public options listener: socket.ListenOptions, identity: move server.Identity, requestLimits: http.Limits -> Options {
+    http2.options() => multiplexed
+    Options {
+        listener: listener
+        identity: identity
+        requestLimits: requestLimits
+        http2: multiplexed
+        alpn: server.AlpnPolicy.AllowAbsent
+    }
+}
+
+# Whether `http2.Options.accept` can take these. Otherwise a mistake of the program would
+# only show when the first client has chosen HTTP/2.
+isUsable options: http2.Options -> Bool {
+    options.fields => fields
+    (options.limits -> isValid)
+        and fields.maxEncodedBytes >= 0 and fields.maxEncodedBytes <= 1_073_741_824
+        and fields.maxSectionBytes >= 0 and fields.maxSectionBytes <= 1_073_741_824
+        and fields.maxFieldCount >= 0
+}
+
+impl Options {
+    # Limits of HTTP/2 that are out of range give InvalidOptions.
+    public listen: move self -> Result<Server, secure.Error> uses Network {
+        self.http2 => multiplexed
+        isUsable(multiplexed) -> unless { Result<Server, secure.Error>.Err(secure.Error.InvalidOptions) -> return }
+        secure.ConnectionOptions { requestLimits: self.requestLimits, alpn: self.alpn } => single
+        secure.ServerOptions {
+            listener: self.listener
+            requestLimits: self.requestLimits
+            identity: self.identity
+            alpn: self.alpn
+        } => shared
+        shared -> listenWith(http2.protocols()) -> when {
+            Ok(service) {
+                Result<Server, secure.Error>.Ok(Server {
+                    service: service
+                    http1: single
+                    http2: multiplexed
+                })
+            }
+            Err(error) { Result<Server, secure.Error>.Err(error) }
+        }
+    }
+}
+
+impl Server {
+    public localEndpoint: self -> Result<net.Endpoint, secure.Error> uses Network {
+        self.service -> localEndpoint
+    }
+
+    # Waits for one TCP connection, whatever it is going to speak. The handshake is a
+    # separate call, so a slow client does not keep the listener busy.
+    public accept: self, control: client.IoControl -> Result<secure.Pending, secure.Error> uses Network, Clock {
+        self.service -> accept(control)
+    }
+
+    # Runs the TLS handshake, in which the client chooses the protocol. A failure closes
+    # only this connection.
+    public handshake: self, pending: move secure.Pending, control: client.IoControl -> Result<Connection, secure.Error> uses Network, Random, Clock {
+        self.service -> negotiate(pending, control)? => channel
+        channel -> protocolIs(['h', '2']) -> if { self -> multiplexed(channel) } else { self -> single(channel) }
+    }
+
+    multiplexed: self, channel: move tls.Stream -> Result<Connection, secure.Error> uses Network, Clock {
+        self.http2 -> accept(channel) -> when {
+            Ok(connection) { Result<Connection, secure.Error>.Ok(model.Connection.Http2(connection)) }
+            Err(error) { Result<Connection, secure.Error>.Err(secure.Error.Tls(error)) }
+        }
+    }
+
+    single: self, channel: move tls.Stream -> Result<Connection, secure.Error> uses Network {
+        self.http1 -> accept(channel) -> when {
+            Ok(connection) { Result<Connection, secure.Error>.Ok(model.Connection.Http1(connection)) }
+            Err(error) { Result<Connection, secure.Error>.Err(error) }
+        }
+    }
+
+    # Stops accepting. The returned Drain finishes responses of HTTP/1.1 within its
+    # deadline. Each connection of HTTP/2 ends with its own `shutdown`.
+    public shutdown: move self, deadline: time.Deadline -> secure.Drain uses Network {
+        self.service => service
+        service -> shutdown(deadline)
+    }
+
+    # Stops accepting and leaves accepted connections to their owners.
+    public close: move self -> Unit uses Network {
+        self.service => service
+        service -> close
+    }
+}

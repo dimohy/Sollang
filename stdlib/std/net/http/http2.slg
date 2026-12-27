@@ -1,0 +1,341 @@
+namespace std.net.http.http2
+
+import std.net as net
+import std.net.http as http
+import std.net.http.http2.connection as connection
+import std.net.http.http2.core as core
+import std.net.http.http3.message as message
+import std.net.http.http3.qpack as qpack
+import std.net.socket as socket
+import std.net.tls.hello as hello
+import std.net.tls.stream as tls
+import std.time as time
+
+# One HTTP/2 connection of a server (RFC 9113) on a TLS stream that the program has
+# accepted. `std.net.http.negotiated_server` accepts connections for this module and for
+# HTTP/1.1 on one port. The calls are those of `std.net.http.http3`; the client is in
+# `std.net.http.http2.client`. The program calls `next` in a loop. This call sends and
+# receives and returns what the program has to know. No other call waits or uses the
+# transport: `read` returns the content that has arrived, and `write` takes as much as
+# there is room for. So neither side can stop the other, and a request that is slow
+# delays no other one.
+#
+# `next` waits for one connection only. A program with several, such as a proxy, gives
+# each of them a deadline in the past until none has news, and then lets one of them wait
+# for a few milliseconds. That is the longest delay for the others.
+#
+# There is no push, no extended CONNECT, no priority among the responses, and no HTTP/2
+# without TLS.
+#
+# When a response is complete, the server discards the content that the program has not
+# read and that still arrives: at most 1 MiB, and for two seconds. Then it asks the
+# client to stop. Some clients read a response only when they have sent everything.
+#
+# A client that keeps the server busy without a use loses the connection with
+# ENHANCE_YOUR_CALM: by requests that it resets or that are wrong, by frames that change
+# nothing, or by questions whose answers it does not read. The limits are in
+# `std.net.http.http2.core`, and useful work pays for such frames.
+
+public struct Options {
+    # The limits of a header or trailer section. A request with a larger header section
+    # gets the status 431. Clients only learn `maxSectionBytes`, so the other two have to
+    # allow as much. The Huffman codes of rare bytes are up to four times as long as the
+    # bytes themselves. All `cookie` fields of a request count as one.
+    public fields: qpack.Limits
+    # The number of requests at the same time, and the content that waits.
+    public limits: core.Limits
+    # How long a request waits for its client: for the next piece of content that the
+    # program wants, and for room for more of the response. A client that sends or takes
+    # only a little each time keeps a request open for longer, and the time that the
+    # program needs has no limit. The time in which the client sends or takes something of
+    # other requests, or cannot send because the program does not read them, does not
+    # count either. Only a client that takes other responses but gives one no room keeps
+    # that one waiting. A client that takes nothing of the whole connection for this long
+    # loses it. The transport tells what the client has taken only in steps that can be
+    # larger than 100,000 bytes, so a short time ends slow connections that still move. A
+    # tunnel has no such limit. Zero means no limit at all.
+    public stallTimeout: time.Duration
+}
+
+# Names one request for the time of its connection. A name outlives its request and does
+# no harm then.
+public struct RequestId {
+    # The number of the stream. No other request of the connection has it.
+    public number: UInt64
+    name: core.RequestId
+}
+
+public struct Request {
+    public id: RequestId
+    public head: message.Request
+}
+
+# Why a request has ended before its response was complete.
+public enum Cause {
+    # The client gave up the request or the response with this error code.
+    Reset(UInt64)
+    # The content does not have the length that the head declares, or it breaks another
+    # rule of RFC 9113.
+    Malformed
+    # The client kept the server waiting for longer than `stallTimeout`.
+    Stalled
+    # The connection is over.
+    Disconnected
+}
+
+public struct Cancellation {
+    public id: RequestId
+    public cause: Cause
+}
+
+public enum Event {
+    # The head of a request is complete. The program answers with `respond`, or with
+    # `begin`, `write` and `finish`, now or later, or gives it up with `cancel`. It has
+    # to refuse a request for an authority that is not its own, with the status 421 (RFC
+    # 9110 7.4). Nothing tells it of content before it has called `read`.
+    Request(Request)
+    # `read` has something new. This comes once after `read` has returned Pending, or
+    # Data without the rest of what is there. So the program can read once or as often as
+    # it wants for each event.
+    Readable(RequestId)
+    # `write` takes content again after it did not take everything.
+    Writable(RequestId)
+    # The request has ended before the program was done with it. It is the last event of
+    # the request. After `respond` and `finish` the program is done: nothing tells it
+    # whether the client has taken the whole response.
+    Cancelled(Cancellation)
+    # The client has answered `ping`.
+    PingAck
+    # The connection has ended. This is the last event.
+    Stopped(connection.Ending)
+}
+
+public enum ReadResult {
+    # This many bytes of content were appended.
+    Data(Int)
+    # Nothing is there now. A Readable event will follow.
+    Pending
+    # The content is complete.
+    End
+    # The request has ended, or its content was given up with the response.
+    Closed
+}
+
+# Why a call for a response has changed nothing.
+public enum Refusal {
+    # The request has ended. If the program was not done with it, the Cancelled event
+    # tells why.
+    Closed
+    # The response has begun already, has not begun yet or is complete.
+    OutOfOrder
+    # The content does not have the declared length, or the response has none.
+    WrongLength
+    # The client does not accept such a large head. The request stays open: the program
+    # can send a smaller head or call `cancel`.
+    HeadTooLarge
+}
+
+# One connection.
+public struct Server {
+    link: connection.Connection
+}
+
+# The usual limits of web servers.
+public options: -> Options => Options {
+    fields: qpack.Limits {
+        maxEncodedBytes: 65_536
+        maxSectionBytes: 16_384
+        maxFieldCount: 512
+    }
+    limits: core.limits()
+    stallTimeout: connection.duration(60_000)
+}
+
+# The ALPN protocol for the options of `std.net.tls.stream`. A server that also speaks
+# other protocols adds them and looks at `protocolIs` before `accept`.
+public protocols: -> hello.Protocols => connection.protocols()
+
+impl Options {
+    # Begins the connection after the handshake of TLS. This does not wait. A stream
+    # without the ALPN protocol h2 gives the error and the alert no_application_protocol
+    # (120) and is closed.
+    public accept: self, channel: move tls.Stream -> Result<Server, tls.Error> uses Network, Clock {
+        connection.begin(channel, true, self.limits, self.fields, 0, self.stallTimeout) -> when {
+            Ok(link) { Result<Server, tls.Error>.Ok(Server { link: link }) }
+            Err(error) { Result<Server, tls.Error>.Err(error) }
+        }
+    }
+}
+
+impl RequestId {
+    public isSame: self, other: RequestId -> Bool => self.number == other.number
+}
+
+impl Request {
+    # Starts the head of the response. A known length of the content is part of it.
+    public response: self, status: Int, contentLength: Option<UInt64> -> Result<message.ResponseWriter, http.Error> {
+        message.response(self.head -> methodText, status, contentLength)
+    }
+}
+
+# Starts a trailer section for `finishWith`.
+public trailerSection: -> message.TrailerWriter => message.trailerWriter()
+
+nameOf name: core.RequestId -> RequestId => RequestId { number: name.number, name: name }
+
+causeOf cause: core.Cause -> Cause => cause -> when {
+    Reset(code) { Cause.Reset(code) }
+    Stalled { Cause.Stalled }
+    Disconnected { Cause.Disconnected }
+    else { Cause.Malformed }
+}
+
+refusalOf refusal: core.Refusal -> Refusal => refusal -> when {
+    OutOfOrder { Refusal.OutOfOrder }
+    WrongLength { Refusal.WrongLength }
+    HeadTooLarge { Refusal.HeadTooLarge }
+    # The others concern a client.
+    else { Refusal.Closed }
+}
+
+resultOf result: Result<Unit, core.Refusal> -> Result<Unit, Refusal> => result -> when {
+    Ok { Result<Unit, Refusal>.Ok }
+    Err(refusal) { Result<Unit, Refusal>.Err(refusalOf(refusal)) }
+}
+
+# An event of the connection for a server. None is for a client only.
+eventOf event: move core.Event -> Option<Event> => event -> when {
+    Request(request) {
+        Request { id: nameOf(request.id), head: request.head } => given
+        Option<Event>.Some(Event.Request(given))
+    }
+    Readable(id) { Option<Event>.Some(Event.Readable(nameOf(id))) }
+    Writable(id) { Option<Event>.Some(Event.Writable(nameOf(id))) }
+    Cancelled(cancellation) {
+        Cancellation { id: nameOf(cancellation.id), cause: causeOf(cancellation.cause) } => given
+        Option<Event>.Some(Event.Cancelled(given))
+    }
+    PingAck { Option<Event>.Some(Event.PingAck) }
+    else { Option<Event>.None }
+}
+
+impl Server {
+    public localEndpoint: self -> Result<net.Endpoint, socket.SocketError> uses Network => self.link -> localEndpoint
+
+    public remoteEndpoint: self -> Result<net.Endpoint, socket.SocketError> uses Network => self.link -> remoteEndpoint
+
+    # The number of requests that are not over.
+    public active: self -> Int => self.link.rules -> active
+
+    # Serves the connection until something has happened, and returns it. A deadline in
+    # the past makes one round without waiting. The errors are TimedOut, Cancelled and
+    # Deadline, after which the connection goes on, and Closed after Stopped. Everything
+    # that ends the connection is told by Stopped.
+    public next: mut self, control: tls.Control -> Result<Event, tls.Error> uses Network, Clock {
+        true -> while {
+            self.link -> next(control) -> when {
+                Ok(news) => news -> when {
+                    Event(event) => eventOf(event) -> when {
+                        Some(value) { Result<Event, tls.Error>.Ok(value) -> return }
+                        None {}
+                    }
+                    Stopped(ending) { Result<Event, tls.Error>.Ok(Event.Stopped(ending)) -> return }
+                }
+                Err(error) { Result<Event, tls.Error>.Err(error) -> return }
+            }
+        }
+        Result<Event, tls.Error>.Err(tls.Error.Closed)
+    }
+
+    # Appends at most `maxBytes` bytes of the content of a request. The client gets
+    # credit for more content as the program reads it. After Pending, and after Data when
+    # there is more, a Readable event follows. A read of 0 bytes asks for no event.
+    public read: mut self, id: RequestId, output: mut [UInt8; ~], maxBytes: Int -> ReadResult {
+        self.link.rules -> read(id.name, output, maxBytes) -> when {
+            Data(count) { ReadResult.Data(count) }
+            Pending { ReadResult.Pending }
+            End { ReadResult.End }
+            Closed { ReadResult.Closed }
+        }
+    }
+
+    # The trailer section of a request whose content was read to its end, as long as the
+    # response is not complete, and otherwise until the next call of `next`. The first
+    # call returns it.
+    public trailers: mut self, id: RequestId -> Option<message.Fields> {
+        self.link.rules -> trailers(id.name)
+    }
+
+    # Lets the program read the content also after the end of the response. Otherwise
+    # `respond` and `finish` give up what was not read. The program then has to read up
+    # to the end or to call `cancel`.
+    public keepContent: mut self, id: RequestId -> Unit {
+        self.link.rules -> keepContent(id.name)
+    }
+
+    # Sends the head of a response, whose content follows with `write`. After a head with
+    # a status below 200 another one has to follow. The server adds a date to any other
+    # head without one. For HEAD and for a status without content the client gets only the
+    # head: `write` takes everything and sends nothing, and the response ends with
+    # `finish` as usual. A program whose content has no end has to look at the method.
+    public begin: mut self, id: RequestId, head: ref message.ResponseHead -> Result<Unit, Refusal> uses Clock {
+        self.link -> refreshDate
+        self.link.rules -> answer(id.name, head) -> resultOf
+    }
+
+    # Sends content[start ..] as far as there is room and returns how many bytes were
+    # taken. When that is not everything, a Writable event follows.
+    public write: mut self, id: RequestId, content: [UInt8], start: Int -> Result<Int, Refusal> {
+        self.link.rules -> write(id.name, content, start) -> when {
+            Ok(count) { Result<Int, Refusal>.Ok(count) }
+            Err(refusal) { Result<Int, Refusal>.Err(refusalOf(refusal)) }
+        }
+    }
+
+    # Ends a response after its content. The server keeps what the client has not taken
+    # yet.
+    public finish: mut self, id: RequestId -> Result<Unit, Refusal> {
+        message.trailerWriter() => nothing
+        self.link.rules -> finish(id.name, nothing) -> resultOf
+    }
+
+    # Ends a response after its content with a trailer section. A tunnel has none, and a
+    # response that cannot have content ends without it.
+    public finishWith: mut self, id: RequestId, trailers: ref message.TrailerWriter -> Result<Unit, Refusal> {
+        self.link.rules -> finish(id.name, trailers) -> resultOf
+    }
+
+    # Sends a complete response. The content has to have the declared length. For HEAD
+    # and for a status without content it is not sent. The server copies the content and
+    # keeps it until the client takes it, whatever `limits` says. A client can ask for many
+    # responses and take none, so large content belongs into `write`.
+    public respond: mut self, id: RequestId, head: ref message.ResponseHead, content: [UInt8] -> Result<Unit, Refusal> uses Clock {
+        self.link -> refreshDate
+        self.link.rules -> respond(id.name, head, content) -> resultOf
+    }
+
+    # Gives up a request and its response with an error code of RFC 9113 section 7, such
+    # as `frame.requestCancelled()` of `std.net.http.http2.frame`, which also stands for a
+    # code that does not fit into a frame. No event of it follows.
+    public cancel: mut self, id: RequestId, code: UInt64 -> Unit {
+        self.link.rules -> cancel(id.name, code)
+    }
+
+    # Asks whether the client is there. A PingAck event follows. False when it has not
+    # answered an earlier call yet, or when the connection is over.
+    public ping: mut self -> Bool => self.link.rules -> ping
+
+    # Accepts no more requests as soon as the client knows it, and at the latest after
+    # two seconds. The connection ends after the last response, at the latest at the
+    # deadline, and Stopped is the last event. A second call only sets another deadline.
+    public shutdown: mut self, deadline: time.Deadline -> Result<Unit, tls.Error> uses Clock {
+        self.link -> shutdown(deadline)
+    }
+
+    # Ends the connection at once. Open requests are lost, and also what the client has
+    # not read yet can be.
+    public close: move self -> Unit uses Network {
+        self.link => link
+        link -> close
+    }
+}

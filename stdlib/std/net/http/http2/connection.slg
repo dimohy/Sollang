@@ -1,0 +1,460 @@
+namespace std.net.http.http2.connection
+
+import std.net as net
+import std.net.http.http2.connection as model
+import std.net.http.http2.core as core
+import std.net.http.http3.qpack as qpack
+import std.net.socket as socket
+import std.net.tls.hello as hello
+import std.net.tls.stream as tls
+import std.time as time
+
+# One HTTP/2 connection over a TLS stream for either side: the rules of `core` with the
+# transport and the clock. Only `next` uses the transport, apart from `close`.
+
+# Why a connection has ended.
+public enum Ending {
+    # The last request was over after `shutdown` or after GOAWAY of the server, or the
+    # time limit of `shutdown` was reached.
+    Finished
+    # The peer closed the connection, with this error code of RFC 9113 section 7 or with
+    # 0 when it named none.
+    Peer(UInt64)
+    # The peer broke a rule and was told this error code.
+    Local(UInt64)
+    # The peer took nothing for longer than `stallTimeout`.
+    Stalled
+    # The transport failed. After Truncated the peer closed it without saying so.
+    Transport(tls.Error)
+}
+
+public enum News {
+    Event(core.Event)
+    Stopped(Ending)
+}
+
+public struct Connection {
+    channel: tls.Stream
+    # Calls of the program go here. They never wait.
+    public rules: core.Core
+    isServer: Bool
+    start: time.MonotonicInstant
+    # The second of the date field.
+    dateSecond: Long
+    # What the transport has not taken yet begins at `batchAt`.
+    batch: [UInt8; ~]
+    batchAt: Int
+    # When the transport took something for the last time or had nothing to take.
+    movedAt: UInt64
+    # Milliseconds, `never` for no limit.
+    stallTimeout: UInt64
+    isStalled: Bool
+    canSend: Bool
+    canReceive: Bool
+    failure: Option<tls.Error>
+    # The time limit of `shutdown`.
+    endsAt: UInt64
+    # When this side stops waiting for the peer to close, `never` before it begins, and
+    # when it does so without a sign of the peer.
+    lingerEnd: UInt64
+    quietEnd: UInt64
+    isStopped: Bool
+}
+
+never: -> UInt64 => 18_446_744_073_709_551_615
+
+# Reads after which `next` looks at its deadline although more has arrived.
+roundLimit: -> Int => 64
+
+readLimit: -> Int => 65_536
+
+# How long the end of a connection waits for the peer to close. Closing earlier can
+# destroy what it has not read yet, because a socket that still gets input after that
+# resets the connection. The first number counts from the last sign of the peer.
+quietTime: -> UInt64 => 5_000
+
+lingerTime: -> UInt64 => 30_000
+
+# The ALPN protocols of a client or server that only speaks HTTP/2.
+public protocols: -> hello.Protocols {
+    hello.protocols() => names!
+    names! -> add(['h', '2']) => isAdded
+    names!
+}
+
+public duration milliseconds: Long -> time.Duration {
+    time.milliseconds(milliseconds) -> when {
+        Ok(value) { value }
+        Err(_) { duration(0) }
+    }
+}
+
+smaller left: UInt64, right: UInt64 -> UInt64 => left < right -> if { left } else { right }
+
+isValid fields: qpack.Limits -> Bool {
+    fields.maxEncodedBytes >= 0 and fields.maxEncodedBytes <= 1_073_741_824
+        and fields.maxSectionBytes >= 0 and fields.maxSectionBytes <= 1_073_741_824
+        and fields.maxFieldCount >= 0
+}
+
+# Begins a connection. Nothing is sent before `next`. A stream for which the handshake
+# has not selected h2 gives the alert no_application_protocol. After an error the stream
+# is closed.
+public begin channel: move tls.Stream, isServer: Bool, limits: core.Limits, fields: qpack.Limits, maxInterim: Int, stallTimeout: time.Duration -> Result<Connection, tls.Error> uses Network, Clock {
+    (limits -> isValid) and isValid(fields) and maxInterim >= 0
+        -> unless {
+            channel -> close
+            Result<Connection, tls.Error>.Err(tls.Error.InvalidOptions) -> return
+        }
+    channel -> protocolIs(['h', '2']) -> unless {
+        channel -> refuse(120)
+        Result<Connection, tls.Error>.Err(tls.Error.Local(120)) -> return
+    }
+    UInt64(stallTimeout -> asMilliseconds) => stall
+    Result<Connection, tls.Error>.Ok(Connection {
+        channel: channel
+        rules: core.create(isServer, limits, fields, maxInterim, stall)
+        isServer: isServer
+        start: time.monotonicClock() -> now
+        dateSecond: -1
+        batch: [UInt8; ~]
+        batchAt: 0
+        movedAt: 0
+        stallTimeout: stall > 0 -> if { stall } else { never() }
+        isStalled: false
+        canSend: true
+        canReceive: true
+        failure: Option<tls.Error>.None
+        endsAt: never()
+        lingerEnd: never()
+        quietEnd: never()
+        isStopped: false
+    })
+}
+
+impl Connection {
+    public localEndpoint: self -> Result<net.Endpoint, socket.SocketError> uses Network => self.channel -> localEndpoint
+
+    public remoteEndpoint: self -> Result<net.Endpoint, socket.SocketError> uses Network => self.channel -> remoteEndpoint
+
+    # Milliseconds since the start of the connection.
+    clock: self -> UInt64 uses Clock {
+        time.monotonicClock() -> now -> durationSince(self.start) -> when {
+            Ok(value) { UInt64(value -> asMilliseconds) }
+            Err(_) { 0 }
+        }
+    }
+
+    # Makes sure that the date of a response tells the present second.
+    public refreshDate: mut self -> Unit uses Clock {
+        time.wallClock() -> now => now
+        now -> asUnixMilliseconds => millis
+        millis / 1_000 == self.dateSecond -> if { return }
+        [UInt8; ~] => text!
+        (text! -> len) < 29 -> while { text! -> push(' ') }
+        now -> formatHttpDate(text!) -> when {
+            Ok(_) {}
+            Err(_) { return }
+        }
+        self.rules -> setDate(text!)
+        millis / 1_000 => self.dateSecond
+    }
+
+    # Sends and receives until something has happened. A deadline in the past makes one
+    # round without waiting. An error does not harm the connection; only after Stopped
+    # every call returns Closed.
+    public next: mut self, control: tls.Control -> Result<News, tls.Error> uses Network, Clock {
+        self.isStopped -> if { Result<News, tls.Error>.Err(tls.Error.Closed) -> return }
+        0 => rounds!
+        true -> while {
+            self -> clock => now
+            self.rules -> tick(now)
+            self.isServer -> if { self -> refreshDate }
+            self -> send(now)
+            self.canReceive and (self.rules -> wantsInput)
+                -> if { self -> takeArrived(control) => hasArrived }
+            self.rules -> next -> when {
+                Some(event) { Result<News, tls.Error>.Ok(News.Event(event)) -> return }
+                None {}
+            }
+            self.rules -> isOver -> if {
+                self -> linger(now, control) -> if {
+                    true => self.isStopped
+                    Result<News, tls.Error>.Ok(News.Stopped(self -> reason)) -> return
+                }
+            }
+            self -> goesOn(control) -> if {
+                rounds! + 1 => rounds!
+                rounds! >= roundLimit() and isExpired(control)
+                    -> if {
+                        control.cancellation.requested
+                            -> if { tls.Error.Cancelled } else { tls.Error.TimedOut } => error
+                        Result<News, tls.Error>.Err(error) -> return
+                    }
+            } else {
+                # Everything that has arrived counts before a request is given up.
+                self.rules -> sweep(self -> isBlocked) -> unless { self -> wait(now, control)? }
+            }
+        }
+        Result<News, tls.Error>.Err(tls.Error.TimedOut)
+    }
+
+    # Sends one batch as far as the transport takes it now.
+    send: mut self, now: UInt64 -> Unit uses Network {
+        self.canSend -> unless { return }
+        self -> isBlocked -> unless {
+            self.rules -> takeOutput => batch
+            batch => self.batch
+            0 => self.batchAt
+            now => self.movedAt
+            (self.batch -> len) == 0 -> if { return }
+        }
+        self.channel -> sendReady(self.batch, self.batchAt) -> when {
+            Ok(end) {
+                end > self.batchAt or not (self -> isBlocked)
+                    -> if {
+                        now => self.movedAt
+                        now + quietTime() => self.quietEnd
+                    }
+                end => self.batchAt
+            }
+            Err(error) {
+                false => self.canSend
+                self -> note(error)
+            }
+        }
+    }
+
+    # Whether a part of the last batch waits for the transport.
+    isBlocked: self -> Bool {
+        self.canSend and (self.batchAt < (self.batch -> len) or (self.channel -> hasUnsent))
+    }
+
+    # The first failure tells the reason.
+    note: mut self, error: tls.Error -> Unit {
+        self.failure -> when {
+            Some(_) {}
+            None { Option<tls.Error>.Some(error) => self.failure }
+        }
+    }
+
+    # Makes progress without waiting. False when the peer or the transport has to do
+    # something first.
+    goesOn: mut self, control: tls.Control -> Bool uses Network, Clock {
+        self.canSend and (self.rules -> hasOutput) and not (self -> isBlocked) => hasMore
+        self.rules -> isOver -> if { hasMore -> return }
+        self.canReceive and (self -> takeArrived(control))
+            -> if { true -> return }
+        hasMore -> if { true -> return }
+        self -> isBlocked -> if { false -> return }
+        # Nothing more can be received or sent.
+        self.canReceive and self.canSend -> if { false -> return }
+        self.rules -> endInput
+        self.rules -> codeOfPeer => code
+        self.rules -> end(core.Ending.Peer(code))
+        true
+    }
+
+    # Takes what has arrived until the program has something to learn, but no more than
+    # `send` sends at once. A peer can give credit in a record for every few octets that
+    # it has read, and everything that it asks for waits behind them. False when nothing
+    # has arrived.
+    takeArrived: mut self, control: tls.Control -> Bool uses Network, Clock {
+        0 => rounds!
+        0 => octets!
+        rounds! < roundLimit() and octets! < readLimit() and self.canReceive
+            -> while {
+                self.rules.input -> len => before
+                self -> receive(control) -> unless { rounds! > 0 -> return }
+                octets! + (self.rules.input -> len) - before => octets!
+                self.rules -> absorb -> if { true -> return }
+                rounds! + 1 => rounds!
+            }
+        rounds! > 0
+    }
+
+    # Takes one record that has arrived. False when there is none.
+    receive: mut self, control: tls.Control -> Bool uses Network, Clock {
+        self.channel -> hasArrived(control) -> when {
+            Ok(value) { value }
+            Err(error) {
+                self -> loseInput(error)
+                true -> return
+            }
+        } -> unless { false -> return }
+        self.channel -> readAppend(self.rules.input, readLimit(), control) -> when {
+            Ok(count) {
+                count == 0 -> if {
+                    false => self.canReceive
+                    self.rules -> endInput
+                }
+            }
+            Err(error) { self -> loseInput(error) }
+        }
+        true
+    }
+
+    # A failed stream can send nothing either.
+    loseInput: mut self, error: tls.Error -> Unit {
+        self -> note(error)
+        false => self.canReceive
+        false => self.canSend
+        self.rules -> endInput
+    }
+
+    # After the end of all requests: sends what is left and waits until the peer closes,
+    # so that nothing is lost. True when that is done or takes too long.
+    linger: mut self, now: UInt64, control: tls.Control -> Bool uses Network, Clock {
+        self.lingerEnd == never() -> if {
+            smaller(now + lingerTime(), self.endsAt) => self.lingerEnd
+            now + quietTime() => self.quietEnd
+        }
+        self.canSend -> unless { true -> return }
+        (self -> isBlocked) or (self.rules -> hasOutput)
+            -> if { self -> dropInput(control) } else {
+                # A client has got everything that it wanted.
+                (self -> endsQuietly) or (self.channel -> leave)
+                    -> if { true -> return }
+            }
+        now >= self.lingerEnd or now >= self.quietEnd
+    }
+
+    # Nobody wants the input any more, but the peer may read only when it has sent it.
+    dropInput: mut self, control: tls.Control -> Unit uses Network, Clock {
+        0 => rounds!
+        rounds! < roundLimit() and self.canReceive and (self -> receive(control))
+            -> while {
+                self.rules -> dropInput
+                rounds! + 1 => rounds!
+            }
+    }
+
+    endsQuietly: self -> Bool {
+        self.isServer -> if { false -> return }
+        self.rules -> reason -> when {
+            Finished { true }
+            else { false }
+        }
+    }
+
+    # Waits for the peer or the transport, at most until something is due here.
+    wait: mut self, now: UInt64, control: tls.Control -> Result<Unit, tls.Error> uses Network, Clock {
+        self -> isBlocked => sends
+        sends and now - self.movedAt >= self.stallTimeout
+            -> if {
+                true => self.isStalled
+                false => self.canSend
+                self.rules -> end(core.Ending.Finished)
+                Result<Unit, tls.Error>.Ok -> return
+            }
+        self -> due(sends) => due
+        due <= now -> if { Result<Unit, tls.Error>.Ok -> return }
+        limited(control, now, due)? => bounded
+        sends or (self.channel -> hasUnsent) => wantsRoom
+        wantsRoom
+            -> if { self.canReceive -> if { socket.InterestMode.ReadWrite } else { socket.InterestMode.Write } } else { socket.InterestMode.Read } => interest
+        self.channel -> awaitReady(interest, bounded) -> when {
+            Ok(_) {
+                self.rules -> isOver -> if { now + quietTime() => self.quietEnd }
+                Result<Unit, tls.Error>.Ok
+            }
+            Err(error) => error -> when {
+                # Without the end of the deadline only something of this side is due.
+                TimedOut => isExpired(control) -> if {
+                    Result<Unit, tls.Error>.Err(error)
+                } else { Result<Unit, tls.Error>.Ok }
+                Socket(_) {
+                    self -> loseInput(error)
+                    Result<Unit, tls.Error>.Ok
+                }
+                else { Result<Unit, tls.Error>.Err(error) }
+            }
+        }
+    }
+
+    # When something is due here.
+    due: self, sends: Bool -> UInt64 {
+        self.rules -> isOver -> if { smaller(self.lingerEnd, self.quietEnd) -> return }
+        self.rules -> due => time
+        sends and self.stallTimeout < never()
+            -> if { smaller(time, self.movedAt + self.stallTimeout) } else { time }
+    }
+
+    reason: self -> Ending {
+        self.isStalled -> if { model.Ending.Stalled -> return }
+        self.rules -> reason -> when {
+            Finished { model.Ending.Finished }
+            Local(code) { model.Ending.Local(code) }
+            Peer(code) {
+                code == 0 -> if { self -> failed } else { model.Ending.Peer(code) }
+            }
+        }
+    }
+
+    # The end of a connection for which the peer has given no reason.
+    failed: self -> Ending => self.failure -> when {
+        Some(error) { model.Ending.Transport(error) }
+        None { model.Ending.Peer(0) }
+    }
+
+    # Begins no more requests. Those that are open end with `next`, at the deadline at
+    # the latest. A second call only sets another deadline.
+    public shutdown: mut self, deadline: time.Deadline -> Result<Unit, tls.Error> uses Clock {
+        deadline -> remaining(time.monotonicClock() -> now) -> when {
+            Ok(value) { UInt64(value -> asMilliseconds) }
+            Err(error) { Result<Unit, tls.Error>.Err(tls.Error.Deadline(error)) -> return }
+        } => left
+        (self -> clock) + left => self.endsAt
+        self.lingerEnd < never() -> if { smaller(self.lingerEnd, self.endsAt) => self.lingerEnd }
+        self.rules -> leave(self.endsAt)
+        Result<Unit, tls.Error>.Ok
+    }
+
+    # Ends the connection at once. What the transport does not take now is lost, and so
+    # can be what the peer has not read yet.
+    public close: move self -> Unit uses Network {
+        self.channel => channel!
+        self.rules => rules!
+        self.batch => batch
+        not self.isStopped and self.canSend and (channel! -> pushes(batch, self.batchAt))
+            -> if {
+                rules! -> stop
+                rules! -> takeOutput => last
+                channel! -> pushes(last, 0) => isSent
+            }
+        channel! -> close
+    }
+}
+
+# Whether the transport takes everything now.
+pushes channel: mut tls.Stream, bytes: ref [UInt8; ~], start: Int -> Bool uses Network {
+    channel -> sendReady(bytes, start) -> when {
+        Ok(end) { end == (bytes -> len) and not (channel -> hasUnsent) }
+        Err(_) { false }
+    }
+}
+
+isExpired control: tls.Control -> Bool uses Clock {
+    control.cancellation.requested -> if { true -> return }
+    control.deadline -> isDue(time.monotonicClock() -> now) -> when {
+        Ok(value) { value }
+        Err(_) { true }
+    }
+}
+
+# The limit of one wait: the earlier one of the deadline and `due`.
+limited control: tls.Control, now: UInt64, due: UInt64 -> Result<tls.Control, tls.Error> uses Clock {
+    time.monotonicClock() => clock
+    control.deadline -> remaining(clock -> now) -> when {
+        Ok(value) { UInt64(value -> asMilliseconds) }
+        Err(error) { Result<tls.Control, tls.Error>.Err(tls.Error.Deadline(error)) -> return }
+    } => left
+    due - now < left -> unless { Result<tls.Control, tls.Error>.Ok(control) -> return }
+    clock -> deadlineAfter(duration(Long(due - now))) -> when {
+        Ok(deadline) {
+            tls.Control { deadline: deadline, cancellation: control.cancellation } => bounded
+            Result<tls.Control, tls.Error>.Ok(bounded)
+        }
+        Err(error) { Result<tls.Control, tls.Error>.Err(tls.Error.Deadline(error)) }
+    }
+}
