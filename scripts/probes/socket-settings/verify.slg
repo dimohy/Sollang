@@ -1,0 +1,177 @@
+# The settings of sockets whose effect a program can see: room for datagrams that wait,
+# time limits beyond 49 days, and a wait for room while the peer has closed its direction.
+
+import std.io
+import std.net as net
+import std.net.socket as socket
+import std.time as time
+
+answer name: Text, value: Bool -> Unit uses Console {
+    value -> if { "$name: yes" -> println } else { "$name: no" -> println }
+}
+
+duration milliseconds: Long -> Result<Option<time.Duration>, socket.SocketError> {
+    time.milliseconds(milliseconds) -> when {
+        Ok(value) { Option<time.Duration>.Some(value) -> Result<Option<time.Duration>, socket.SocketError>.Ok }
+        Err(_) {
+            socket.SocketError { kind: socket.SocketErrorKind.InvalidArgument, code: 0 } => error
+            error -> Result<Option<time.Duration>, socket.SocketError>.Err
+        }
+    }
+}
+
+pattern length: Int -> [UInt8; ~] {
+    [UInt8; ~] => bytes!
+    0 => index!
+    index! < length -> while {
+        bytes! -> push(UInt8(index! % 251))
+        index! + 1 => index!
+    }
+    bytes!
+}
+
+# How many of 1,000 datagrams a socket keeps while nobody reads.
+kept larger: Bool -> Result<Int, socket.SocketError> uses Network {
+    net.loopback(0) -> unified => endpoint
+    socket.DatagramBindOptions { endpoint: endpoint, reuseAddress: false } => options
+    options -> bind? => receiver
+    larger -> if { receiver -> setReceiveBuffer(4_194_304)? }
+    receiver -> localEndpoint? => address
+    options -> bind? => sender
+    pattern(1_200) => bytes
+    0 => sent!
+    sent! < 1_000 -> while {
+        sender -> sendTo(address, bytes)? => size
+        size == UIntSize(1_200) -> if { sent! + 1 => sent! }
+    }
+    duration(Long(20))? => pause
+    0 => count!
+    true => more!
+    more! -> while {
+        receiver -> poll(socket.PollMode.Read, pause)? => ready
+        ready -> if {
+            receiver -> receiveFrom(1_500)? => datagram
+            datagram.bytes -> len => size
+            size == 1_200 -> if { count! + 1 => count! }
+        } else { false => more! }
+    }
+    Result<Int, socket.SocketError>.Ok(count!)
+}
+
+# Datagrams stay whole or not: both settings must be accepted for each kind of socket.
+whole name: Text, endpoint: net.Endpoint -> Result<Unit, socket.SocketError> uses Network, Console {
+    socket.DatagramBindOptions { endpoint: endpoint, reuseAddress: false } => options
+    options -> bind? => near
+    options -> bind? => far
+    far -> localEndpoint? => address
+    pattern(1_200) => bytes
+    near -> setDontFragment(true)?
+    near -> sendTo(address, bytes)? => first
+    near -> setDontFragment(false)?
+    near -> sendTo(address, bytes)? => second
+    answer("$name: sent whole and dividable", first == second)
+    Result<Unit, socket.SocketError>.Ok
+}
+
+struct Pair {
+    near: socket.TcpStream
+    far: socket.TcpStream
+}
+
+connect: -> Result<Pair, socket.SocketError> uses Network {
+    net.loopback(0) -> unified => endpoint
+    socket.ListenOptions { endpoint: endpoint, backlog: 4, reuseAddress: true } -> listen? => listener
+    listener -> localEndpoint? => address
+    address -> connect? => near
+    listener -> accept? => far
+    Pair { near: near, far: far } => pair
+    pair -> Result<Pair, socket.SocketError>.Ok
+}
+
+limits: -> Result<Unit, socket.SocketError> uses Network, Console {
+    connect()? => pair
+    # 60 days: more than fits into 32 bits of milliseconds.
+    duration(Long(5_184_000_000))? => long
+    pair.near -> setReadTimeout(long)?
+    pair.near -> setWriteTimeout(long)?
+    pair.near -> readTimeout? => read
+    pair.near -> writeTimeout? => write
+    answer("a read limit of 60 days is kept as at least 49", isLong(read))
+    answer("a write limit of 60 days is kept as at least 49", isLong(write))
+    Result<Unit, socket.SocketError>.Ok
+}
+
+isLong limit: Option<time.Duration> -> Bool {
+    limit -> when {
+        Some(value) { (value -> asMilliseconds) >= 4_233_600_000 }
+        None { false }
+    }
+}
+
+fill connection: socket.TcpStream -> Result<Long, socket.SocketError> uses Network {
+    pattern(16_384) => piece
+    connection -> setNonblocking(true)?
+    Long(0) => total!
+    false => full!
+    not full! -> while {
+        connection -> send(piece) -> when {
+            Ok(sent) { total! + Long(sent) => total! }
+            Err(_) { true => full! }
+        }
+    }
+    connection -> setNonblocking(false)?
+    Result<Long, socket.SocketError>.Ok(total!)
+}
+
+room: -> Result<Unit, socket.SocketError> uses Network, Clock, Console {
+    connect()? => pair
+    duration(0)? => atOnce
+    duration(60)? => shortly
+    pair.near -> poll(socket.PollMode.Write, atOnce)? => empty
+    answer("room at the beginning", empty)
+    # The other side takes some of the octets into its own buffer a little later.
+    fill(pair.near)? => first
+    pair.near -> poll(socket.PollMode.Write, shortly)? => moved
+    moved -> if { fill(pair.near)? } else { Long(0) } => second
+    pair.near -> poll(socket.PollMode.Write, shortly)? => full
+    answer("room while the buffers are full", full)
+    pair.far -> shutdown(socket.ShutdownDirection.Send)?
+    pair.near -> receive(16)? => end
+    answer("the peer has closed its direction", (end -> len) == 0)
+    time.monotonicClock() => clock
+    clock -> now => before
+    pair.near -> poll(socket.PollMode.Write, shortly)? => closed
+    answer("room while full and half closed", closed)
+    clock -> now -> durationSince(before) -> when {
+        Ok(elapsed) { elapsed -> asMilliseconds }
+        Err(_) { Long(-1) }
+    } => waited
+    answer("that answer took the whole time", waited >= 59)
+    first + second => expected
+    Long(0) => taken!
+    taken! < expected -> while {
+        pair.far -> receive(65_536)? => part
+        taken! + Long(part -> len) => taken!
+    }
+    pair.near -> poll(socket.PollMode.Write, atOnce)? => again
+    answer("room after the peer has read", again)
+    Result<Unit, socket.SocketError>.Ok
+}
+
+run: -> Result<Unit, socket.SocketError> uses Network, Clock, Console {
+    kept(false)? => usual
+    kept(true)? => larger
+    answer("a larger buffer keeps more datagrams", larger > usual)
+    whole("IPv4", net.loopback(0) -> unified)?
+    whole("IPv6", net.loopbackIpv6(0) -> unified)?
+    limits()?
+    room()?
+    Result<Unit, socket.SocketError>.Ok
+}
+
+main {
+    run() -> when {
+        Ok(_) { "done" -> println }
+        Err(error) { "failed $(error.code)" -> println }
+    }
+}

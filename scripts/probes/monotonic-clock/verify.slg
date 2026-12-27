@@ -1,0 +1,32 @@
+import std.time
+
+# The monotonic clock promises steps of one millisecond. A clock that only follows the
+# timer interrupt of Windows moves in steps of 10 to 16 milliseconds.
+main {
+    time.monotonicClock() => clock
+    clock -> capabilities => abilities
+    abilities.resolution -> asMilliseconds => promised
+    clock -> now => last!
+    0 => steps!
+    0 => fine!
+    true => forward!
+    steps! < 60 -> while {
+        clock -> now => current
+        current -> durationSince(last!) -> when {
+            Ok(elapsed) {
+                elapsed -> asMilliseconds => step
+                step > 0 -> if {
+                    steps! + 1 => steps!
+                    step <= promised -> if { fine! + 1 => fine! }
+                    current => last!
+                }
+            }
+            Err(_) {
+                false => forward!
+                steps! + 1 => steps!
+            }
+        }
+    }
+    # A busy computer can stop the program for a while, but not at every step.
+    "promised=$promised fine=$(fine! >= 20) forward=$(forward!)" -> println
+}

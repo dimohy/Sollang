@@ -1338,6 +1338,43 @@ internal sealed partial class LinuxLlvmRuntimePlatform
           ret %sollang.socket_result %result
         }
 
+        define internal %sollang.socket_result @sollang_platform_socket_set_option(i64 %socket, i32 %option, i32 %value) #0 {
+        entry:
+          %descriptor = trunc i64 %socket to i32
+          %setting = alloca i32, align 4
+          store i32 %value, ptr %setting, align 4
+          switch i32 %option, label %unknown [
+            i32 1, label %receive_buffer
+            i32 2, label %whole_datagrams
+          ]
+        receive_buffer:
+          %receive_status = call i32 @setsockopt(i32 %descriptor, i32 1, i32 8, ptr %setting, i32 4)
+          br label %finish
+        whole_datagrams:
+          %stays_whole = icmp ne i32 %value, 0
+          %mode = select i1 %stays_whole, i32 3, i32 1
+          store i32 %mode, ptr %setting, align 4
+          %v4_status = call i32 @setsockopt(i32 %descriptor, i32 0, i32 10, ptr %setting, i32 4)
+          %v6_status = call i32 @setsockopt(i32 %descriptor, i32 41, i32 23, ptr %setting, i32 4)
+          %whole_status = and i32 %v4_status, %v6_status
+          br label %finish
+        finish:
+          %status = phi i32 [ %receive_status, %receive_buffer ], [ %whole_status, %whole_datagrams ]
+          %ok = icmp eq i32 %status, 0
+          br i1 %ok, label %success, label %failure
+        failure:
+          %error = call i32 @sollang_socket_errno()
+          %kind = call i32 @sollang_socket_error_kind(i32 %error)
+          %failed = call %sollang.socket_result @sollang_socket_result(i64 -1, i32 %kind, i32 %error)
+          ret %sollang.socket_result %failed
+        unknown:
+          %unknown_result = call %sollang.socket_result @sollang_socket_result(i64 -1, i32 1, i32 0)
+          ret %sollang.socket_result %unknown_result
+        success:
+          %result = call %sollang.socket_result @sollang_socket_result(i64 0, i32 -1, i32 0)
+          ret %sollang.socket_result %result
+        }
+
         define internal %sollang.socket_result @sollang_platform_socket_bind_datagram(ptr %endpoint, i1 %reuse) #0 {
         entry:
           %socket_address = alloca [28 x i8], align 8

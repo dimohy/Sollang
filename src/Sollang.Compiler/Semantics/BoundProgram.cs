@@ -315,6 +315,7 @@ internal enum BoundFunctionKind
     RuntimeSocketPeekFrom,
     RuntimeSocketClose,
     RuntimeSocketSetNonblocking,
+    RuntimeSocketSetOption,
     RuntimeSocketPoll,
     RuntimeSocketReactorWait,
     RuntimeSocketCompletionCreate,
@@ -1726,9 +1727,12 @@ internal sealed partial class TypeDefinitionTable
         {
             return _pointerSize;
         }
+        // These hold 64-bit lengths behind a pointer, on every target.
+        if (IsDynamicArray(type) || IsDictionary(type))
+        {
+            return 8;
+        }
         if (_dynTraits.ContainsKey(type)
-            || IsDynamicArray(type)
-            || IsDictionary(type)
             || IsTask(type)
             || IsStream(type)
             || IsEventStream(type))
@@ -1743,8 +1747,9 @@ internal sealed partial class TypeDefinitionTable
             TypeId.Int or TypeId.UInt32 or TypeId.Float32 or TypeId.CodePoint => 4,
             TypeId.Int64 or TypeId.UInt64 or TypeId.Float64 => 8,
             TypeId.Size or TypeId.UIntSize => _pointerSize,
-            TypeId.Text or TypeId.Arguments or TypeId.Arena
-                or TypeId.SourceText or TypeId.MappedBytes or TypeId.MutableMappedBytes => _pointerSize,
+            TypeId.Arguments => _pointerSize,
+            TypeId.Text or TypeId.Arena
+                or TypeId.SourceText or TypeId.MappedBytes or TypeId.MutableMappedBytes => 8,
             _ when _enums.ContainsKey(type) => 8,
             _ => Math.Min(Math.Max(InlineSizeOf(type), 1), 8)
         };

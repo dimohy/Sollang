@@ -1,0 +1,69 @@
+import std.net as net
+import std.net.socket as socket
+import std.time
+
+struct Round {
+    early: Int
+    elapsed: Long
+}
+
+# Eight waits of five milliseconds on a socket that receives nothing.
+measure receiver: socket.UdpSocket -> Result<Round, socket.SocketError> uses Network, Clock {
+    time.monotonicClock() => clock
+    clock -> now => start
+    0 => early!
+    0..<8 -> each {
+        clock -> now => before
+        waitFor(receiver, 5)? => isReady
+        # The clock counts whole milliseconds, so one is allowed to be missing.
+        isReady or millisecondsSince(before) < 4 -> if { early! + 1 => early! }
+    }
+    millisecondsSince(start) => elapsed
+    Round { early: early!, elapsed: elapsed } => round
+    round -> Result<Round, socket.SocketError>.Ok
+}
+
+waitFor receiver: socket.UdpSocket, milliseconds: Int -> Result<Bool, socket.SocketError> uses Network, Clock {
+    time.milliseconds(Long(milliseconds)) -> when {
+        Ok(value) { value }
+        Err(_) { Result<Bool, socket.SocketError>.Ok(true) -> return }
+    } => delay
+    time.monotonicClock() -> deadlineAfter(delay) -> when {
+        Ok(value) { value }
+        Err(_) { Result<Bool, socket.SocketError>.Ok(true) -> return }
+    } => deadline
+    receiver -> pollUntil(socket.PollMode.Read, deadline)
+}
+
+millisecondsSince start: time.MonotonicInstant -> Long uses Clock {
+    time.monotonicClock() -> now => current
+    current -> durationSince(start) -> when {
+        Ok(elapsed) { elapsed -> asMilliseconds }
+        Err(_) { Long(-1) }
+    }
+}
+
+run: -> Result<Unit, socket.SocketError> uses Console, Network, Clock {
+    net.loopback(0) -> unified => endpoint
+    socket.DatagramBindOptions { endpoint: endpoint, reuseAddress: false } => options
+    options -> bind? => receiver
+    0 => early!
+    Long(1_000) => fastest!
+    # A busy computer can delay some of the rounds, but not every one.
+    0..<10 -> each {
+        receiver -> measure? => round
+        early! + round.early => early!
+        round.elapsed < fastest! -> if { round.elapsed => fastest! }
+    }
+    "early=$(early!) punctual=$(fastest! < 80)" -> println
+    Result<Unit, socket.SocketError>.Ok
+}
+
+# A socket wait of a few milliseconds ends about then. Windows alone would end it at the
+# next tick of its timer, 10 to 16 milliseconds apart.
+main {
+    run() -> when {
+        Ok(_) {}
+        Err(error) { "socket error $(error.code)" -> println }
+    }
+}

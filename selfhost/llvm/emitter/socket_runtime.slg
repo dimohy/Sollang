@@ -4,6 +4,10 @@ public emitTypeRuntime: -> Unit uses Console {
     "%sollang.socket_result = type { i64, i32, i32 }" -> println
 }
 
+# Windows ends a wait at a tick of its timer, and the ticks can be 16 ms apart. For a
+# wait of at most 100 ms @sollang_socket_fine_timer asks for a tick each millisecond.
+# WSAPoll also ends a wait for room when the peer has closed its direction, although
+# nothing can be sent. So @sollang_socket_wait_room uses select, which goes on waiting.
 public emitWindowsRuntime: -> Unit uses Console {
     """
     @sollang_winsock_state = internal global i32 0
@@ -32,6 +36,8 @@ public emitWindowsRuntime: -> Unit uses Console {
     declare dllimport i32 @getsockopt(i64, i32, i32, ptr, ptr)
     declare dllimport i32 @ioctlsocket(i64, i32, ptr)
     declare dllimport i32 @WSAPoll(ptr, i32, i32)
+    declare dllimport i32 @timeBeginPeriod(i32)
+    declare dllimport i32 @timeEndPeriod(i32)
     declare dllimport i32 @select(i32, ptr, ptr, ptr, ptr)
         define internal %sollang.socket_result @sollang_socket_result(i64 %value, i32 %kind, i32 %code) #0 {
         entry:
@@ -161,6 +167,69 @@ public emitWindowsRuntime: -> Unit uses Console {
           ret %sollang.socket_result %success_result
         }
 
+        define internal i1 @sollang_socket_fine_timer(i32 %timeout) #0 {
+        entry:
+          %offset = add i32 %timeout, -1
+          %is_short = icmp ult i32 %offset, 100
+          br i1 %is_short, label %raise, label %done
+
+        raise:
+          %status = call i32 @timeBeginPeriod(i32 1)
+          %raised = icmp eq i32 %status, 0
+          br label %done
+
+        done:
+          %result = phi i1 [ false, %entry ], [ %raised, %raise ]
+          ret i1 %result
+        }
+
+        define internal { i32, i32 } @sollang_socket_wait(ptr %descriptors, i32 %count, i32 %timeout) #0 {
+        entry:
+          %raised = call i1 @sollang_socket_fine_timer(i32 %timeout)
+          %status = call i32 @WSAPoll(ptr %descriptors, i32 %count, i32 %timeout)
+          %error = call i32 @WSAGetLastError()
+          br i1 %raised, label %restore, label %done
+
+        restore:
+          %restore_status = call i32 @timeEndPeriod(i32 1)
+          br label %done
+
+        done:
+          %with_status = insertvalue { i32, i32 } poison, i32 %status, 0
+          %result = insertvalue { i32, i32 } %with_status, i32 %error, 1
+          ret { i32, i32 } %result
+        }
+
+        define internal { i32, i32 } @sollang_socket_wait_room(i64 %socket, i32 %timeout) #0 {
+        entry:
+          %writable = alloca { i32, [1 x i64] }, align 8
+          %limit = alloca { i32, i32 }, align 4
+          store i32 1, ptr %writable, align 8
+          %entry_address = getelementptr inbounds { i32, [1 x i64] }, ptr %writable, i32 0, i32 1, i32 0
+          store i64 %socket, ptr %entry_address, align 8
+          %seconds = udiv i32 %timeout, 1000
+          store i32 %seconds, ptr %limit, align 4
+          %milliseconds = urem i32 %timeout, 1000
+          %microseconds = mul i32 %milliseconds, 1000
+          %microseconds_address = getelementptr inbounds { i32, i32 }, ptr %limit, i32 0, i32 1
+          store i32 %microseconds, ptr %microseconds_address, align 4
+          %endless = icmp slt i32 %timeout, 0
+          %limit_or_none = select i1 %endless, ptr null, ptr %limit
+          %raised = call i1 @sollang_socket_fine_timer(i32 %timeout)
+          %status = call i32 @select(i32 0, ptr null, ptr %writable, ptr null, ptr %limit_or_none)
+          %error = call i32 @WSAGetLastError()
+          br i1 %raised, label %restore, label %done
+
+        restore:
+          %restore_status = call i32 @timeEndPeriod(i32 1)
+          br label %done
+
+        done:
+          %with_status = insertvalue { i32, i32 } poison, i32 %status, 0
+          %result = insertvalue { i32, i32 } %with_status, i32 %error, 1
+          ret { i32, i32 } %result
+        }
+
         define internal %sollang.socket_result @sollang_platform_socket_poll(i64 %socket, i32 %mode, i1 %has_timeout, i64 %milliseconds) #0 {
         entry:
           %descriptor = alloca { i64, i16, i16 }, align 8
@@ -178,12 +247,29 @@ public emitWindowsRuntime: -> Unit uses Console {
           %bounded_timeout = select i1 %timeout_overflow, i64 2147483647, i64 %milliseconds
           %timeout32 = trunc i64 %bounded_timeout to i32
           %timeout = select i1 %has_timeout, i32 %timeout32, i32 -1
-          %status = call i32 @WSAPoll(ptr %descriptor, i32 1, i32 %timeout)
+          %is_write = icmp eq i32 %mode, 1
+          br i1 %is_write, label %wait_room, label %wait_event
+
+        wait_room:
+          %room = call { i32, i32 } @sollang_socket_wait_room(i64 %socket, i32 %timeout)
+          %room_status = extractvalue { i32, i32 } %room, 0
+          %room_failed = icmp slt i32 %room_status, 0
+          br i1 %room_failed, label %failure, label %has_room
+
+        has_room:
+          %room64 = zext i32 %room_status to i64
+          %room_result = call %sollang.socket_result @sollang_socket_result(i64 %room64, i32 -1, i32 0)
+          ret %sollang.socket_result %room_result
+
+        wait_event:
+          %waited = call { i32, i32 } @sollang_socket_wait(ptr %descriptor, i32 1, i32 %timeout)
+          %status = extractvalue { i32, i32 } %waited, 0
           %failed = icmp slt i32 %status, 0
           br i1 %failed, label %failure, label %success
 
         failure:
-          %error = call i32 @WSAGetLastError()
+          %failed_wait = phi { i32, i32 } [ %room, %wait_room ], [ %waited, %wait_event ]
+          %error = extractvalue { i32, i32 } %failed_wait, 1
           %kind = call i32 @sollang_socket_error_kind(i32 %error)
           %failure_result = call %sollang.socket_result @sollang_socket_result(i64 -1, i32 %kind, i32 %error)
           ret %sollang.socket_result %failure_result
@@ -275,12 +361,13 @@ public emitWindowsRuntime: -> Unit uses Console {
           %timeout32 = trunc i64 %bounded_timeout to i32
           %timeout = select i1 %has_timeout, i32 %timeout32, i32 -1
           %count32 = trunc i64 %interest_count to i32
-          %status = call i32 @WSAPoll(ptr %descriptors, i32 %count32, i32 %timeout)
+          %waited = call { i32, i32 } @sollang_socket_wait(ptr %descriptors, i32 %count32, i32 %timeout)
+          %status = extractvalue { i32, i32 } %waited, 0
           %failed = icmp slt i32 %status, 0
           br i1 %failed, label %failure, label %scan_prepare
 
         failure:
-          %error = call i32 @WSAGetLastError()
+          %error = extractvalue { i32, i32 } %waited, 1
           %kind = call i32 @sollang_socket_error_kind(i32 %error)
           %failure_result = call %sollang.socket_result @sollang_socket_result(i64 -1, i32 %kind, i32 %error)
           ret %sollang.socket_result %failure_result
@@ -1176,10 +1263,8 @@ public emitWindowsRuntime: -> Unit uses Console {
         define internal %sollang.socket_result @sollang_platform_socket_set_read_timeout(i64 %socket, i1 %has_timeout, i64 %millis) #0 {
         entry:
           %positive = icmp sgt i64 %millis, 0
-          %fits = icmp ule i64 %millis, 4294967295
-          %duration_valid = and i1 %positive, %fits
           %disabled = xor i1 %has_timeout, true
-          %valid = or i1 %disabled, %duration_valid
+          %valid = or i1 %disabled, %positive
           br i1 %valid, label %configure, label %invalid_argument
 
         invalid_argument:
@@ -1188,7 +1273,9 @@ public emitWindowsRuntime: -> Unit uses Console {
 
         configure:
           %value = alloca i32, align 4
-          %millis32 = trunc i64 %millis to i32
+          %too_long = icmp ugt i64 %millis, 4294967295
+          %bounded = select i1 %too_long, i64 4294967295, i64 %millis
+          %millis32 = trunc i64 %bounded to i32
           %selected = select i1 %has_timeout, i32 %millis32, i32 0
           store i32 %selected, ptr %value, align 4
           %status = call i32 @setsockopt(i64 %socket, i32 65535, i32 4102, ptr %value, i32 4)
@@ -1234,10 +1321,8 @@ public emitWindowsRuntime: -> Unit uses Console {
         define internal %sollang.socket_result @sollang_platform_socket_set_write_timeout(i64 %socket, i1 %has_timeout, i64 %millis) #0 {
         entry:
           %positive = icmp sgt i64 %millis, 0
-          %fits = icmp ule i64 %millis, 4294967295
-          %duration_valid = and i1 %positive, %fits
           %disabled = xor i1 %has_timeout, true
-          %valid = or i1 %disabled, %duration_valid
+          %valid = or i1 %disabled, %positive
           br i1 %valid, label %configure, label %invalid_argument
 
         invalid_argument:
@@ -1246,7 +1331,9 @@ public emitWindowsRuntime: -> Unit uses Console {
 
         configure:
           %value = alloca i32, align 4
-          %millis32 = trunc i64 %millis to i32
+          %too_long = icmp ugt i64 %millis, 4294967295
+          %bounded = select i1 %too_long, i64 4294967295, i64 %millis
+          %millis32 = trunc i64 %bounded to i32
           %selected = select i1 %has_timeout, i32 %millis32, i32 0
           store i32 %selected, ptr %value, align 4
           %status = call i32 @setsockopt(i64 %socket, i32 65535, i32 4101, ptr %value, i32 4)
@@ -1286,6 +1373,39 @@ public emitWindowsRuntime: -> Unit uses Console {
           %disabled = icmp eq i32 %value32, 0
           %timeout = select i1 %disabled, i64 -1, i64 %value64
           %result = call %sollang.socket_result @sollang_socket_result(i64 %timeout, i32 -1, i32 0)
+          ret %sollang.socket_result %result
+        }
+
+        define internal %sollang.socket_result @sollang_platform_socket_set_option(i64 %socket, i32 %option, i32 %value) #0 {
+        entry:
+          %setting = alloca i32, align 4
+          store i32 %value, ptr %setting, align 4
+          switch i32 %option, label %unknown [
+            i32 1, label %receive_buffer
+            i32 2, label %whole_datagrams
+          ]
+        receive_buffer:
+          %receive_status = call i32 @setsockopt(i64 %socket, i32 65535, i32 4098, ptr %setting, i32 4)
+          br label %finish
+        whole_datagrams:
+          %v4_status = call i32 @setsockopt(i64 %socket, i32 0, i32 14, ptr %setting, i32 4)
+          %v6_status = call i32 @setsockopt(i64 %socket, i32 41, i32 14, ptr %setting, i32 4)
+          %whole_status = and i32 %v4_status, %v6_status
+          br label %finish
+        finish:
+          %status = phi i32 [ %receive_status, %receive_buffer ], [ %whole_status, %whole_datagrams ]
+          %ok = icmp eq i32 %status, 0
+          br i1 %ok, label %success, label %failure
+        failure:
+          %error = call i32 @WSAGetLastError()
+          %kind = call i32 @sollang_socket_error_kind(i32 %error)
+          %failed = call %sollang.socket_result @sollang_socket_result(i64 -1, i32 %kind, i32 %error)
+          ret %sollang.socket_result %failed
+        unknown:
+          %unknown_result = call %sollang.socket_result @sollang_socket_result(i64 -1, i32 1, i32 0)
+          ret %sollang.socket_result %unknown_result
+        success:
+          %result = call %sollang.socket_result @sollang_socket_result(i64 0, i32 -1, i32 0)
           ret %sollang.socket_result %result
         }
 
@@ -2784,6 +2904,43 @@ public emitLinuxRuntime: -> Unit uses Console {
           %disabled = and i1 %disabled_seconds, %disabled_microseconds
           %timeout = select i1 %disabled, i64 -1, i64 %millis
           %result = call %sollang.socket_result @sollang_socket_result(i64 %timeout, i32 -1, i32 0)
+          ret %sollang.socket_result %result
+        }
+
+        define internal %sollang.socket_result @sollang_platform_socket_set_option(i64 %socket, i32 %option, i32 %value) #0 {
+        entry:
+          %descriptor = trunc i64 %socket to i32
+          %setting = alloca i32, align 4
+          store i32 %value, ptr %setting, align 4
+          switch i32 %option, label %unknown [
+            i32 1, label %receive_buffer
+            i32 2, label %whole_datagrams
+          ]
+        receive_buffer:
+          %receive_status = call i32 @setsockopt(i32 %descriptor, i32 1, i32 8, ptr %setting, i32 4)
+          br label %finish
+        whole_datagrams:
+          %stays_whole = icmp ne i32 %value, 0
+          %mode = select i1 %stays_whole, i32 3, i32 1
+          store i32 %mode, ptr %setting, align 4
+          %v4_status = call i32 @setsockopt(i32 %descriptor, i32 0, i32 10, ptr %setting, i32 4)
+          %v6_status = call i32 @setsockopt(i32 %descriptor, i32 41, i32 23, ptr %setting, i32 4)
+          %whole_status = and i32 %v4_status, %v6_status
+          br label %finish
+        finish:
+          %status = phi i32 [ %receive_status, %receive_buffer ], [ %whole_status, %whole_datagrams ]
+          %ok = icmp eq i32 %status, 0
+          br i1 %ok, label %success, label %failure
+        failure:
+          %error = call i32 @sollang_socket_errno()
+          %kind = call i32 @sollang_socket_error_kind(i32 %error)
+          %failed = call %sollang.socket_result @sollang_socket_result(i64 -1, i32 %kind, i32 %error)
+          ret %sollang.socket_result %failed
+        unknown:
+          %unknown_result = call %sollang.socket_result @sollang_socket_result(i64 -1, i32 1, i32 0)
+          ret %sollang.socket_result %unknown_result
+        success:
+          %result = call %sollang.socket_result @sollang_socket_result(i64 0, i32 -1, i32 0)
           ret %sollang.socket_result %result
         }
 

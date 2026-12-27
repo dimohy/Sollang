@@ -449,6 +449,21 @@ impl UdpSocket {
         deadlineTimeout(deadline)? => timeout
         self -> poll(mode, timeout)
     }
+
+    # Asks the system to keep `bytes` bytes of datagrams that wait for the program. It
+    # drops what arrives without room, so a program that also computes needs more than
+    # the usual 64 or 208 KiB. The system may give less, or a little more.
+    public setReceiveBuffer: self, bytes: Int -> Result<Unit, SocketError> uses Network {
+        self -> setOption(1, bytes)
+    }
+
+    # Whether a link that is too small for a datagram has to drop it (the IPv4 bit Don't
+    # Fragment) instead of dividing it. When the first link is too small, `sendTo` fails
+    # with an error then.
+    public setDontFragment: self, enabled: Bool -> Result<Unit, SocketError> uses Network {
+        enabled -> if { 1 } else { 0 } => value
+        self -> setOption(2, value)
+    }
 }
 
 impl TcpStream {

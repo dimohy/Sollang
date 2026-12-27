@@ -87,7 +87,8 @@ internal sealed partial class WindowsLlvmRuntimePlatform : LlvmRuntimePlatform
         functions.AppendLine("declare dllimport ptr @GetProcessHeap()");
         functions.AppendLine("declare dllimport ptr @HeapAlloc(ptr, i32, i64)");
         functions.AppendLine("declare dllimport i32 @HeapFree(ptr, i32, ptr)");
-        functions.AppendLine("declare dllimport i64 @GetTickCount64()");
+        functions.AppendLine("declare dllimport i32 @QueryPerformanceCounter(ptr)");
+        functions.AppendLine("declare dllimport i32 @QueryPerformanceFrequency(ptr)");
         functions.AppendLine("declare dllimport void @GetSystemTimePreciseAsFileTime(ptr)");
         functions.AppendLine("declare dllimport void @Sleep(i32)");
         functions.AppendLine("declare dllimport ptr @GetCommandLineW()");
@@ -584,7 +585,18 @@ internal sealed partial class WindowsLlvmRuntimePlatform : LlvmRuntimePlatform
         functions.AppendLine("""
             define internal i64 @sollang_now_millis() #0 {
             entry:
-              %millis = call i64 @GetTickCount64()
+              %counter_slot = alloca i64, align 8
+              %frequency_slot = alloca i64, align 8
+              %counter_status = call i32 @QueryPerformanceCounter(ptr %counter_slot)
+              %frequency_status = call i32 @QueryPerformanceFrequency(ptr %frequency_slot)
+              %counter = load i64, ptr %counter_slot, align 8
+              %frequency = load i64, ptr %frequency_slot, align 8
+              %seconds = udiv i64 %counter, %frequency
+              %rest = urem i64 %counter, %frequency
+              %scaled_rest = mul i64 %rest, 1000
+              %rest_millis = udiv i64 %scaled_rest, %frequency
+              %whole_millis = mul i64 %seconds, 1000
+              %millis = add i64 %whole_millis, %rest_millis
               ret i64 %millis
             }
 

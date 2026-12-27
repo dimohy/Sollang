@@ -200,6 +200,7 @@ internal sealed partial class LlvmEmitter
                         or BoundFunctionKind.RuntimeSocketPeekFrom
                         or BoundFunctionKind.RuntimeSocketClose
                         or BoundFunctionKind.RuntimeSocketSetNonblocking
+                        or BoundFunctionKind.RuntimeSocketSetOption
                         or BoundFunctionKind.RuntimeSocketPoll
                         or BoundFunctionKind.RuntimeSocketReactorWait
                         or BoundFunctionKind.RuntimeSocketCompletionCreate
@@ -413,6 +414,7 @@ internal sealed partial class LlvmEmitter
                     case BoundFunctionKind.RuntimeSocketPeekFrom:
                     case BoundFunctionKind.RuntimeSocketClose:
                     case BoundFunctionKind.RuntimeSocketSetNonblocking:
+                    case BoundFunctionKind.RuntimeSocketSetOption:
                     case BoundFunctionKind.RuntimeSocketPoll:
                     case BoundFunctionKind.RuntimeSocketReactorWait:
                     case BoundFunctionKind.RuntimeSocketCompletionCreate:

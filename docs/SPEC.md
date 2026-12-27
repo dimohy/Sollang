@@ -2615,6 +2615,13 @@ An expired deadline requests a nonblocking poll. A different clock or more
 than 2,147,483,647 remaining milliseconds yields `InvalidArgument` before
 the host wait. Neither operation changes the stream's socket options.
 
+A wait for `PollMode.Write` ends when the kernel takes at least one more octet, or
+when the connection has failed, so that the next call reports the error. A peer
+that has closed only its own direction does not end the wait, because octets can
+still be sent to it. A wait of at most 100 milliseconds ends within about two
+milliseconds of its limit on Windows too, where the usual timer has steps of 15.6
+milliseconds.
+
 `std.net.quic.Endpoint.pollReadUntil(deadline)` reports endpoint readiness.
 A queued datagram satisfies the request immediately after a clock identity
 check. An empty queue delegates to the UDP socket. The check leaves the
@@ -2626,9 +2633,20 @@ synchronous relative I/O timeouts on the live stream. Their argument is
 `None` clears the option. `readTimeout` and `writeTimeout` return
 `Result<Option<std.time.Duration>, SocketError>`, where `None` means blocking
 behavior. A queried value can be rounded upward to the target kernel's timer
-granularity. These operations are non-consuming, allocate no wrapper, and map
+granularity. Windows holds the limit in 32 bits, so a longer one becomes the largest
+that fits, 4,294,967,295 milliseconds or about 49.7 days. These operations are non-consuming, allocate no wrapper, and map
 directly to `SO_RCVTIMEO`/`SO_SNDTIMEO`; they do not define asynchronous or
 absolute-deadline semantics.
+
+`UdpSocket.setReceiveBuffer(bytes)` asks the kernel for room for that many octets of
+datagrams that wait for the program. The kernel can give less: Linux limits the value
+to `net.core.rmem_max` and counts its own overhead. A program that serves many peers
+with one socket needs it, because datagrams that find no room are lost without a sign.
+`UdpSocket.setDontFragment(enabled)` decides whether datagrams for IPv4 carry the
+Don't Fragment bit and whether the host may divide datagrams of either IP version. A
+datagram that is larger than the way allows is then lost, or `sendTo` reports a
+`SocketError`. Both are non-consuming, return `Result<Unit, SocketError>`, and lower to
+native option calls without a wrapper allocation.
 
 `TcpStream.setKeepAlive(enabled)` and `keepAlive` configure and observe the live
 kernel keep-alive switch. `TcpStream.setLinger(timeout)` accepts

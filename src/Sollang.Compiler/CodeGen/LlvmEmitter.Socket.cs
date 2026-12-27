@@ -162,6 +162,10 @@ internal sealed partial class LlvmEmitter
                 function,
                 RequireSocketOwner(argument, function.Name),
                 RequireSocketAdditional<RuntimeBool>(additionalArguments, function.Name)),
+            BoundFunctionKind.RuntimeSocketSetOption => EmitSocketSetOption(
+                function,
+                RequireSocketOwner(argument, function.Name),
+                additionalArguments),
             BoundFunctionKind.RuntimeSocketPoll => EmitSocketPoll(
                 function,
                 RequireSocketOwner(argument, function.Name),
@@ -400,6 +404,24 @@ internal sealed partial class LlvmEmitter
         var raw = EmitSocketPlatformResult(
             "sollang_platform_socket_set_nonblocking",
             $"i64 {ExtractSocketHandle(owner, ownerName)}, i1 {enabled.ValueName}");
+        return EmitSocketResult(function, raw, RuntimeUnit.Instance);
+    }
+
+    private RuntimeEnum EmitSocketSetOption(
+        BoundFunction function,
+        RuntimeStruct owner,
+        IReadOnlyList<RuntimeValue> arguments)
+    {
+        if (arguments.Count != 2
+            || arguments[0] is not RuntimeInt { Type: BoundType.Int } option
+            || arguments[1] is not RuntimeInt { Type: BoundType.Int } value)
+        {
+            throw new SollangException($"{function.Name} expects Int and Int");
+        }
+        var ownerName = _program.Types.GetStruct(owner.Type).Name;
+        var raw = EmitSocketPlatformResult(
+            "sollang_platform_socket_set_option",
+            $"i64 {ExtractSocketHandle(owner, ownerName)}, i32 {option.ValueName}, i32 {value.ValueName}");
         return EmitSocketResult(function, raw, RuntimeUnit.Instance);
     }
 

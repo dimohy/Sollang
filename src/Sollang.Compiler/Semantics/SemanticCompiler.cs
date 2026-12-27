@@ -3592,6 +3592,8 @@ internal sealed partial class SemanticCompiler
             "std.net.socket.UdpSocket.setNonblocking" => RequireSocketBooleanMutationSignature(
                 function, inputType, returnType, "std.net.socket.UdpSocket",
                 BoundFunctionKind.RuntimeSocketSetNonblocking),
+            "std.net.socket.UdpSocket.setOption" => RequireSocketSetOptionSignature(
+                function, inputType, returnType, "std.net.socket.UdpSocket"),
             "std.net.socket.UdpSocket.poll" => RequireSocketPollSignature(
                 function, inputType, returnType, "std.net.socket.UdpSocket"),
             "std.net.socket.UdpSocket.localEndpoint" => RequireSocketEndpointObservationSignature(
@@ -4453,6 +4455,28 @@ internal sealed partial class SemanticCompiler
                 $"intrinsic '{function.Name}' must have signature {ownerTypeName}, Bool -> Result<Unit, SocketError>");
         }
         return kind;
+    }
+
+    private BoundFunctionKind RequireSocketSetOptionSignature(
+        FunctionDeclaration function,
+        BoundType? inputType,
+        BoundType returnType,
+        string ownerTypeName)
+    {
+        var parameters = function.AdditionalParameters ?? [];
+        if (inputType is not { } ownerType
+            || !IsNamedStructType(ownerType, ownerTypeName)
+            || parameters.Count != 2
+            || parameters.Any(parameter => parameter.TypeName != "Int"
+                || parameter.Ownership != FunctionInputOwnership.Default)
+            || !_types.TryGetResultTypes(returnType, out var resultTypes)
+            || resultTypes.Ok != BoundType.Unit
+            || !IsNamedStructType(resultTypes.Error, "std.net.socket.SocketError"))
+        {
+            throw Error(function.Line, function.Column,
+                $"intrinsic '{function.Name}' must have signature {ownerTypeName}, Int, Int -> Result<Unit, SocketError>");
+        }
+        return BoundFunctionKind.RuntimeSocketSetOption;
     }
 
     private BoundFunctionKind RequireSocketPollSignature(
@@ -11635,6 +11659,7 @@ internal sealed partial class SemanticCompiler
                         or BoundFunctionKind.RuntimeSocketPeekFrom
                         or BoundFunctionKind.RuntimeSocketClose
                         or BoundFunctionKind.RuntimeSocketSetNonblocking
+                        or BoundFunctionKind.RuntimeSocketSetOption
                         or BoundFunctionKind.RuntimeSocketPoll
                         or BoundFunctionKind.RuntimeSocketReactorWait
                         or BoundFunctionKind.RuntimeSocketCompletionCreate
@@ -11907,6 +11932,7 @@ internal sealed partial class SemanticCompiler
                     case BoundFunctionKind.RuntimeSocketPeekFrom:
                     case BoundFunctionKind.RuntimeSocketClose:
                     case BoundFunctionKind.RuntimeSocketSetNonblocking:
+                    case BoundFunctionKind.RuntimeSocketSetOption:
                     case BoundFunctionKind.RuntimeSocketPoll:
                     case BoundFunctionKind.RuntimeSocketReactorWait:
                     case BoundFunctionKind.RuntimeSocketCompletionCreate:
@@ -13738,6 +13764,7 @@ internal sealed partial class SemanticCompiler
             case BoundFunctionKind.RuntimeSocketPeekFrom:
             case BoundFunctionKind.RuntimeSocketClose:
             case BoundFunctionKind.RuntimeSocketSetNonblocking:
+            case BoundFunctionKind.RuntimeSocketSetOption:
             case BoundFunctionKind.RuntimeSocketPoll:
             case BoundFunctionKind.RuntimeSocketReactorWait:
             case BoundFunctionKind.RuntimeSocketCompletionCreate:
@@ -15816,6 +15843,7 @@ internal sealed partial class SemanticCompiler
                 or BoundFunctionKind.RuntimeSocketPeekFrom
                 or BoundFunctionKind.RuntimeSocketClose
                 or BoundFunctionKind.RuntimeSocketSetNonblocking
+                or BoundFunctionKind.RuntimeSocketSetOption
                 or BoundFunctionKind.RuntimeSocketPoll
                 or BoundFunctionKind.RuntimeSocketReactorWait
                 or BoundFunctionKind.RuntimeSocketCompletionCreate

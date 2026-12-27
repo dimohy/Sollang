@@ -791,6 +791,31 @@ emitDirectoryNodes target: Int -> Unit uses Console {
     """ -> println
 }
 
+# Milliseconds of the performance counter, which goes on while the computer sleeps.
+# GetTickCount64 would move in steps of 10 to 16 milliseconds.
+public emitWindowsClock: -> Unit uses Console {
+    """
+    declare dllimport i32 @QueryPerformanceCounter(ptr)
+    declare dllimport i32 @QueryPerformanceFrequency(ptr)
+    define internal i64 @sollang_now_millis() {
+    entry:
+      %counter_slot = alloca i64, align 8
+      %frequency_slot = alloca i64, align 8
+      %counter_status = call i32 @QueryPerformanceCounter(ptr %counter_slot)
+      %frequency_status = call i32 @QueryPerformanceFrequency(ptr %frequency_slot)
+      %counter = load i64, ptr %counter_slot, align 8
+      %frequency = load i64, ptr %frequency_slot, align 8
+      %seconds = udiv i64 %counter, %frequency
+      %rest = urem i64 %counter, %frequency
+      %scaled_rest = mul i64 %rest, 1000
+      %rest_millis = udiv i64 %scaled_rest, %frequency
+      %whole_millis = mul i64 %seconds, 1000
+      %millis = add i64 %whole_millis, %rest_millis
+      ret i64 %millis
+    }
+    """ -> println
+}
+
 public emitWindows functions: RuntimeFunctionSymbols, declareIntegerRead: Bool, declareIntegerWrite: Bool, declareIntegerSeek: Bool -> Unit uses Console {
     functions -> emitLegacyIntegerRuntime(true)
     emitWindowsLegacyIntegerRuntime(declareIntegerRead, declareIntegerWrite, declareIntegerSeek)
@@ -799,7 +824,6 @@ public emitWindows functions: RuntimeFunctionSymbols, declareIntegerRead: Bool, 
     declare dllimport ptr @CreateFileMappingA(ptr, ptr, i32, i32, i32, ptr)
     declare dllimport ptr @MapViewOfFile(ptr, i32, i32, i32, i64)
     declare dllimport i32 @UnmapViewOfFile(ptr)
-    declare dllimport i64 @GetTickCount64()
     declare dllimport void @GetSystemTimePreciseAsFileTime(ptr)
     @sollang_stage2_random_state = internal global i64 88172645463325252
     """ -> println
@@ -881,13 +905,7 @@ public emitWindows functions: RuntimeFunctionSymbols, declareIntegerRead: Bool, 
     }
 
     """ -> println
-    "define internal i64 @sollang_now_millis() {" -> println
-    """
-    entry:
-      %value = call i64 @GetTickCount64()
-      ret i64 %value
-    }
-    """ -> println
+    emitWindowsClock()
     "$(functions.definitionPrefix)i64 $(functions.nowMillisRef.name)(" -> print
     false -> writeFunctionRuntimeContext(false)
     ") {" -> println
