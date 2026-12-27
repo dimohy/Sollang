@@ -582,9 +582,10 @@ foreach ($fixtureName in @(
         throw "struct field visibility verifier does not retain fixture: $fixtureName"
     }
 }
+# The verifier derives the LLVM symbols of today from these qualified names.
 foreach ($zeroCostEvidence in @(
-    'sollang_fn_sample_opaque_value_token',
-    'sollang_fn_sample_opaque_value_Token_value',
+    "-QualifiedName 'sample.opaque_value.token'",
+    "-QualifiedName 'sample.opaque_value.Token.value'",
     'insertvalue',
     'extractvalue'
 )) {

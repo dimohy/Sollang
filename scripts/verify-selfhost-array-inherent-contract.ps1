@@ -75,8 +75,13 @@ if ($expressionText.Contains('lastPathChildByAst', [StringComparison]::Ordinal) 
 }
 foreach ($required in @(
     'declaredReceiverValueTypeId! => receiverTypeId!',
-    'structuralReceiverOwnerReference.typeId == receiverTypeId!',
-    'structuralReceiverMethodIdentity.pathHash == identities[sourceIndex].pathHash'
+    'types -> typedMethodOwnerMatches(receiverTypeId, ownerTypeId!, ownerPass! == 1)',
+    'receiverTypeId == ownerTypeId -> if { true -> return }',
+    'and receiver.module == owner.module and receiver.symbol == owner.symbol',
+    'and receiver.first == owner.first and receiver.second == owner.second',
+    'package -> samePreparedMethodNamespace(identities, declarations, moduleIndex!, request.sourceModule)',
+    'declarations.sameSourceNamespace[leftModule * moduleCount + rightModule]',
+    'modules.sameLogicalAnalyzedSource(package.sources, identities, identities[leftModule].sourceIndex, identities[rightModule].sourceIndex'
 )) {
     if (-not $callResolutionText.Contains($required, [StringComparison]::Ordinal)) {
         throw "structural receiver canonical type-id lookup is missing: $required"
@@ -103,7 +108,7 @@ foreach ($required in @(
 if ($harnessText.Contains("`$calls.Stdout -match '(?m)^resolution .* status [^0]", [StringComparison]::Ordinal)) {
     throw 'array gate must not reject unrelated intrinsic resolution records'
 }
-foreach ($required in @('bytes -> arrayMethods.firstPlus','bytes -> arrayMethods.localFirstPlus','bytes[0] == UInt8(7)')) {
+foreach ($required in @('bytes -> arrayMethods.firstPlus','bytes -> arrayMethods.localFirstPlus','[UInt8(7), 9] => bytes','imported == 10 and currentModule == 11 and bytes[0] == 7')) {
     if (-not $fixtureText.Contains($required, [StringComparison]::Ordinal)) { throw "1759 fixture invariant is missing: $required" }
 }
 if (-not $moduleText.Contains('impl Marker', [StringComparison]::Ordinal) -or

@@ -407,14 +407,14 @@ foreach ($required in @(
     "Command(commands.Reader)",
     "Complete([UInt8; ~])",
     "public dormantReader: self, parser: headers.Parser -> Result<Reader, Error>",
-    "public reader: self, parser: headers.Parser, expectedOutputBytes: Int, history: move [UInt8; ~] -> Result<Reader, Error>",
+    "public reader: self, parser: headers.Parser, expectedOutputBytes: Int, history: move [UInt8; ~], distances: commands.Distances -> Result<Reader, Error>",
     "public active: self -> Bool",
     "public read: mut self, window: mut prefix.Window, position: prefix.Position -> Result<Read, Error>",
     "public finish: move self -> Result<[UInt8; ~], Error>",
     "public takeOutput: mut self -> Result<[UInt8; ~], Error>",
     "prefixState!.description -> takeTable",
     "owner.history => history",
-    "executor -> reader(history)"
+    "executor -> resume(history, owner.distances)"
 )) {
     if (-not $compressedStreamSource.Contains($required, [System.StringComparison]::Ordinal)) {
         throw "Brotli compressed-stream reader is missing: $required"
@@ -468,8 +468,10 @@ foreach ($required in @(
     "public decode: move self, input: [UInt8]",
     "public decodeWithHistory: move self, input: [UInt8], history: move [UInt8; ~]",
     "public decodeInto: move self, input: [UInt8], output: mut [UInt8; ~]",
-    "[Int; ~] => distanceRing!",
-    "distanceRing! -> push(16)",
+    "public resume: move self, history: move [UInt8; ~], distances: Distances -> Result<Reader, Error>",
+    "self -> resume(history, initialDistances())",
+    "public initialDistances: -> Distances => Distances {",
+    "fourth: 16",
     "output -> len => outputLength!",
     "outputLength! + self.expectedOutputBytes => targetOutputLength",
     "self.header.commandTrees -> len => commandTreeCount",
