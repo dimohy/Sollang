@@ -2537,6 +2537,18 @@ Shared case names do not authorize reuse: compare compiler/runtime identity,
 source closure, tools, arguments, static expectations and closed process results.
 Keep phase-specific source review separate from shared runtime observations.
 
+Use `python scripts/run-network-suites.py COMPILER windows|linux|linux-asan
+[NAME ...]` for the network suites and probes below `scripts/probes`: TLS,
+HTTP/1.1, HTTP/2, HTTP/3, QUIC, sockets and their cryptography. It builds the
+programs with that one compiler, runs them on Windows, in WSL, or in WSL with
+address and leak checks, and writes a JSON record below `artifacts`. The next
+call reuses what passed with the same compiler, sources, library modules, peers
+and commands, and runs the rest. Read the skipped cases too: a suite that does
+not find a peer passes without the cases of that peer. `unreliable` marks a
+result that passed only after a failure with the same inputs; find the cause
+before relying on it. A new `run.py` needs a row in the table `SUITES` of the
+script; a new `X.slg` beside its `X.stdout.txt` is found without one.
+
 For an LLVM emission or call ABI repair, verify the C# behavior and compare the
 sources first. Runtime helper admission shares the frozen function reachability
 and transitive owned-type drop roots used by emission. Keep ABI type admission
