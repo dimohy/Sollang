@@ -1,0 +1,131 @@
+import std.crypto.hmac_sha256 as hmac
+import std.crypto.hmac_sha384 as hmac384
+import std.crypto.sha256 as sha256
+import std.crypto.sha512 as sha512
+
+# Hashes messages of every length around the padding and block boundaries. Each
+# line shows the first half of the SHA-512 digest of all results, or one digest.
+# generate.py writes the expected output.
+message size: Int, salt: Int -> [UInt8; ~] {
+    [UInt8; ~] => output!
+    0 => index!
+    index! < size -> while {
+        output! -> push(UInt8((index! * 13 + index! / 251 + size * 7 + salt) % 256))
+        index! + 1 => index!
+    }
+    output!
+}
+
+append output: mut [UInt8; ~], bytes: [UInt8] -> Unit {
+    0 => index!
+    index! < (bytes -> len) -> while {
+        output -> push(bytes[index!])
+        index! + 1 => index!
+    }
+}
+
+hash256 bytes: [UInt8] -> [UInt8; 32] {
+    sha256.create() => hasher!
+    hasher! -> update(bytes)
+    hasher! -> finish
+}
+
+show label: Text, bytes: [UInt8] -> Unit uses Console {
+    "0123456789abcdef" => digits
+    "$(label)=" -> print
+    0 => index!
+    index! < (bytes -> len) -> while {
+        digits -> slice(UIntSize(bytes[index!] / 16), 1) -> print
+        digits -> slice(UIntSize(bytes[index!] % 16), 1) -> print
+        index! + 1 => index!
+    }
+    "" -> println
+}
+
+showAll label: Text, results: [UInt8] -> Unit uses Console {
+    results -> sha512.digest => hash
+    [UInt8(0); 16] => half!
+    0 => index!
+    index! < 16 -> while {
+        hash[index!] => half![index!]
+        index! + 1 => index!
+    }
+    label -> show(half!)
+}
+
+main {
+    [UInt8; ~] => million!
+    million! -> reserve(1_000_000)
+    0 => fill!
+    fill! < 1_000_000 -> while {
+        million! -> push('a')
+        fill! + 1 => fill!
+    }
+    [UInt8; ~] => short256!
+    [UInt8; ~] => short384!
+    [UInt8; ~] => short512!
+    0 => size!
+    size! <= 300 -> while {
+        message(size!, 0) => bytes
+        append(short256!, hash256(bytes))
+        append(short384!, bytes -> sha512.digest384)
+        append(short512!, bytes -> sha512.digest)
+        size! + 1 => size!
+    }
+    "sha256 lengths 0 to 300" -> showAll(short256!)
+    "sha256 million a" -> show(hash256(million!))
+    "sha384 lengths 0 to 300" -> showAll(short384!)
+    "sha384 million a" -> show(million! -> sha512.digest384)
+    "sha512 lengths 0 to 300" -> showAll(short512!)
+    "sha512 million a" -> show(million! -> sha512.digest)
+
+    # The same message in three updates: before the split, one byte and the rest.
+    message(200, 0) => whole
+    [UInt8; ~] => split!
+    0 => position!
+    position! <= 200 -> while {
+        [UInt8; ~] => first!
+        [UInt8; ~] => second!
+        [UInt8; ~] => third!
+        0 => index!
+        index! < 200 -> while {
+            index! < position! -> if {
+                first! -> push(whole[index!])
+            } else {
+                index! == position! -> if {
+                    second! -> push(whole[index!])
+                } else {
+                    third! -> push(whole[index!])
+                }
+            }
+            index! + 1 => index!
+        }
+        sha256.create() => hasher!
+        hasher! -> update(first!)
+        hasher! -> update(second!)
+        hasher! -> update(third!)
+        hasher! -> finish => digest
+        append(split!, digest)
+        position! + 1 => position!
+    }
+    "sha256 split at 0 to 200" -> showAll(split!)
+
+    [UInt8; ~] => codes256!
+    [UInt8; ~] => codes384!
+    0 => keySize!
+    keySize! <= 200 -> while {
+        message(keySize!, 1) => key
+        message(keySize! % 70, 0) => text
+        key -> hmac.create => short!
+        short! -> update(text)
+        short! -> finish => code256
+        append(codes256!, code256)
+        key -> hmac384.create => long!
+        long! -> update(text)
+        long! -> finish => code384
+        append(codes384!, code384)
+        keySize! + 1 => keySize!
+    }
+    "hmac sha256 keys 0 to 200" -> showAll(codes256!)
+    "hmac sha384 keys 0 to 200" -> showAll(codes384!)
+}

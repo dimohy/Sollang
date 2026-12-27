@@ -1,0 +1,103 @@
+import std.crypto.bits as bits
+
+# Compares the word functions of std.crypto.bits with results that are built one
+# bit at a time. The counts from 0 to 70 pass the size of both words. The words
+# are edge values followed by the output of a linear congruential generator.
+nextWord word: UInt64 -> UInt64 => word * 6_364_136_223_846_793_005 + 1_442_695_040_888_963_407
+
+wordAt index: Int, previous: UInt64 -> UInt64 {
+    index == 0 -> if { 0 -> return }
+    index == 1 -> if { 1 -> return }
+    index == 2 -> if { 9_223_372_036_854_775_809 -> return }
+    index == 3 -> if { 2_147_483_649 -> return }
+    index == 4 -> if { 18_446_744_073_709_551_615 -> return }
+    nextWord(previous)
+}
+
+countShifts32 word: UInt32 -> Int {
+    word => shifted!
+    word => rotated!
+    UInt32(1) => power!
+    0 => wrong!
+    UInt32(0) => count!
+    count! <= 70 -> while {
+        word -> bits.shiftRight(count!) != shifted! -> if { wrong! + 1 => wrong! }
+        word -> bits.rotateRight(count!) != rotated! -> if { wrong! + 1 => wrong! }
+        count! -> bits.powerOfTwo != power! -> if { wrong! + 1 => wrong! }
+        shifted! / 2 => shifted!
+        rotated! / 2 + rotated! % 2 * 2_147_483_648 => rotated!
+        power! * 2 => power!
+        count! + 1 => count!
+    }
+    wrong!
+}
+
+countShifts64 word: UInt64 -> Int {
+    word => shifted!
+    word => rotated!
+    UInt64(1) => power!
+    0 => wrong!
+    UInt64(0) => count!
+    count! <= 70 -> while {
+        word -> bits.shiftRight64(count!) != shifted!
+            -> if { wrong! + 1 => wrong! }
+        word -> bits.rotateRight64(count!) != rotated!
+            -> if { wrong! + 1 => wrong! }
+        count! -> bits.powerOfTwo64 != power! -> if { wrong! + 1 => wrong! }
+        shifted! / 2 => shifted!
+        rotated! / 2 + rotated! % 2 * 9_223_372_036_854_775_808 => rotated!
+        power! * 2 => power!
+        count! + 1 => count!
+    }
+    wrong!
+}
+
+countLogic left: UInt64, right: UInt64 -> Int {
+    left => leftRest!
+    right => rightRest!
+    UInt64(1) => place!
+    UInt64(0) => different!
+    UInt64(0) => common!
+    0 => index!
+    index! < 64 -> while {
+        leftRest! % 2 => leftBit
+        rightRest! % 2 => rightBit
+        different! + (leftBit + rightBit) % 2 * place! => different!
+        common! + leftBit * rightBit * place! => common!
+        leftRest! / 2 => leftRest!
+        rightRest! / 2 => rightRest!
+        place! * 2 => place!
+        index! + 1 => index!
+    }
+    0 => wrong!
+    UInt32(left % 4_294_967_296) => leftWord
+    UInt32(right % 4_294_967_296) => rightWord
+    left -> bits.xor64(right) != different! -> if { wrong! + 1 => wrong! }
+    left -> bits.and64(right) != common! -> if { wrong! + 1 => wrong! }
+    UInt64(leftWord -> bits.xor(rightWord)) != different! % 4_294_967_296
+        -> if { wrong! + 1 => wrong! }
+    UInt64(leftWord -> bits.and(rightWord)) != common! % 4_294_967_296
+        -> if { wrong! + 1 => wrong! }
+    (left -> bits.not64) + left != 18_446_744_073_709_551_615
+        -> if { wrong! + 1 => wrong! }
+    (leftWord -> bits.not) + leftWord != 4_294_967_295
+        -> if { wrong! + 1 => wrong! }
+    wrong!
+}
+
+main {
+    UInt64(20_250_101) => word!
+    0 => shifts32!
+    0 => shifts64!
+    0 => logic!
+    0 => index!
+    index! < 64 -> while {
+        word! => previous
+        wordAt(index!, previous) => word!
+        shifts32! + countShifts32(UInt32(word! % 4_294_967_296)) => shifts32!
+        shifts64! + countShifts64(word!) => shifts64!
+        logic! + countLogic(word!, previous) + countLogic(previous, word!) => logic!
+        index! + 1 => index!
+    }
+    "words=$(index!) shifts32=$(shifts32!) shifts64=$(shifts64!) logic=$(logic!)" -> println
+}

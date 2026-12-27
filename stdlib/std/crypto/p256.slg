@@ -12,8 +12,8 @@ import std.crypto.random as random
 # Operations on a private scalar or a nonce run a fixed number of steps. They
 # select by multiplication, divide only by constant powers of two, and neither
 # branch on nor index memory by a secret. Signature checks and the rejection of an
-# out-of-range nonce candidate use public results. The generated machine code
-# is not checked for this property.
+# out-of-range nonce candidate use public results. The crypto-constant-time
+# probe checks the generated x86-64 code for this property.
 public enum Error {
     InvalidLength
     InvalidPoint
@@ -105,7 +105,10 @@ subtract left: [UInt64], right: [UInt64] -> Difference {
     Difference { value: output!, borrow: borrow! }
 }
 
-lessThan left: [UInt64], right: [UInt64] -> Bool => subtract(left, right).borrow == 1
+lessThan left: [UInt64], right: [UInt64] -> Bool {
+    subtract(left, right) => difference
+    difference.borrow == 1
+}
 
 # `first` for choice 0 and `second` for choice 1.
 selectLimbs first: [UInt64], second: [UInt64], choice: UInt64 -> [UInt64; 8] {
@@ -359,7 +362,10 @@ fromMontgomery value: [UInt64] -> [UInt64; 8] => montgomery(value, unit(), prime
 validScalar scalar: [UInt64] -> Bool => not isZero(scalar) and lessThan(scalar, order())
 
 # The affine X coordinate reduced modulo the group order.
-orderCoordinate point: Point -> [UInt64; 8] => reduceOnce(fromMontgomery(affine(point).x), 0, order())
+orderCoordinate point: Point -> [UInt64; 8] {
+    affine(point) => plain
+    reduceOnce(fromMontgomery(plain.x), 0, order())
+}
 
 # The leftmost 256 bits of a digest, reduced modulo the group order.
 digestScalar digest: [UInt8] -> [UInt64; 8] {
@@ -566,18 +572,21 @@ appendInteger output: mut [UInt8; ~], signature: [UInt8; 64], offset: Int -> Uni
     }
 }
 
-# The DER ECDSA-Sig-Value of a 64-byte r || s signature, as X.509 and TLS use it.
-public encodeSignature signature: [UInt8; 64] -> [UInt8; ~] {
-    [UInt8; ~] => body!
-    body! -> appendInteger(signature, 0)
-    body! -> appendInteger(signature, 32)
-    [UInt8; ~] => output!
-    output! -> push(48)
-    output! -> push(UInt8(body! -> len))
-    0 => index!
-    index! < (body! -> len) -> while {
-        output! -> push(body![index!])
-        index! + 1 => index!
+impl [UInt8; 64] {
+    # The DER ECDSA-Sig-Value of a 64-byte r || s signature, as X.509 and TLS use
+    # it.
+    public encodeSignature: self -> [UInt8; ~] {
+        [UInt8; ~] => body!
+        body! -> appendInteger(self, 0)
+        body! -> appendInteger(self, 32)
+        [UInt8; ~] => output!
+        output! -> push(48)
+        output! -> push(UInt8(body! -> len))
+        0 => index!
+        index! < (body! -> len) -> while {
+            output! -> push(body![index!])
+            index! + 1 => index!
+        }
+        output!
     }
-    output!
 }

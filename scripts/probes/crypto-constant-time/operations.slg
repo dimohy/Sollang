@@ -1,0 +1,188 @@
+import std.crypto.aes128_gcm as gcm
+import std.crypto.chacha20_poly1305 as aead
+import std.crypto.ed25519 as ed25519
+import std.crypto.hkdf_sha256 as hkdf
+import std.crypto.hkdf_sha384 as hkdf384
+import std.crypto.hmac_sha256 as hmac
+import std.crypto.hmac_sha384 as hmac384
+import std.crypto.p256 as p256
+import std.crypto.sha256 as sha256
+import std.crypto.sha512 as sha512
+import std.crypto.tls13_keys as tls13
+import std.crypto.x25519 as x25519
+import sys.process as process
+
+# operations <name> <secret> <public input> <expected result>, all in hexadecimal.
+# Runs one operation on the secret and prints whether the result is the expected
+# one. run.py compares the traces of runs that differ only in the secret and its
+# result, so the code around the operation must not depend on them either.
+nibble byte: UInt8 -> UInt8 => byte % 16 + byte / 64 * 9
+
+bytesOf text: Text -> [UInt8; ~] {
+    [UInt8; ~] => output!
+    UIntSize(0) => index!
+    index! + 1 < (text -> len) -> while {
+        output! -> push(nibble(text -> byte(index!)) * 16 + nibble(text -> byte(index! + 1)))
+        index! + 2 => index!
+    }
+    output!
+}
+
+fixed32 bytes: [UInt8] -> [UInt8; 32] {
+    [UInt8(0); 32] => output!
+    0 => index!
+    index! < 32 -> while {
+        bytes[index!] => output![index!]
+        index! + 1 => index!
+    }
+    output!
+}
+
+fixed16 bytes: [UInt8] -> [UInt8; 16] {
+    [UInt8(0); 16] => output!
+    0 => index!
+    index! < 16 -> while {
+        bytes[index!] => output![index!]
+        index! + 1 => index!
+    }
+    output!
+}
+
+report actual: [UInt8], expected: [UInt8] -> Unit uses Console {
+    (actual -> len) == (expected -> len) -> unless {
+        "length" -> println
+        return
+    }
+    0 => difference!
+    0 => index!
+    index! < (actual -> len) -> while {
+        Int(actual[index!]) - Int(expected[index!]) => delta
+        difference! + delta * delta => difference!
+        index! + 1 => index!
+    }
+    difference! == 0 -> if { "ok" -> println } else { "wrong" -> println }
+}
+
+agree key: p256.PrivateKey, encoded: [UInt8], expected: [UInt8] -> Unit uses Console {
+    p256.decodePublicKey(encoded) -> when {
+        Ok(peer) { report(key -> sharedSecret(peer), expected) }
+        Err(_) { "point" -> println }
+    }
+}
+
+signP256 key: p256.PrivateKey, digest: [UInt8], expected: [UInt8] -> Unit uses Console {
+    key -> sign(digest) -> when {
+        Some(signature) { report(signature, expected) }
+        None { "none" -> println }
+    }
+}
+
+# A table read at a secret index. run.py has to find it.
+substitute secret: [UInt8] -> [UInt8; 32] {
+    [UInt8(99), 124, 119, 123, 242, 107, 111, 197, 48, 1, 103, 43, 254, 215, 171, 118] => table
+    [UInt8(0); 32] => output!
+    0 => index!
+    index! < 32 -> while {
+        table[Int(secret[index!] % 16)] => output![index!]
+        index! + 1 => index!
+    }
+    output!
+}
+
+# A loop that ends at a secret position. run.py has to find it.
+leadingZeros secret: [UInt8] -> UInt8 {
+    UInt8(0) => count!
+    count! < 32 and secret[Int(count!)] == 0 -> while { count! + 1 => count! }
+    count!
+}
+
+main {
+    process.arguments() => arguments
+    arguments[1] => operation
+    bytesOf(arguments[2]) => secret
+    bytesOf(arguments[3]) => given
+    bytesOf(arguments[4]) => expected
+    operation == "control-address" -> if { report(substitute(secret), expected) }
+    operation == "control-branch" -> if { report([leadingZeros(secret)], expected) }
+    operation == "sha256" -> if {
+        sha256.create() => hasher!
+        hasher! -> update(secret)
+        hasher! -> finish => digest
+        report(digest, expected)
+    }
+    operation == "sha384" -> if { report(secret -> sha512.digest384, expected) }
+    operation == "sha512" -> if { report(secret -> sha512.digest, expected) }
+    operation == "hmac-sha256" -> if {
+        secret -> hmac.create => hasher!
+        hasher! -> update(given)
+        hasher! -> finish => code
+        report(code, expected)
+    }
+    operation == "hmac-sha384" -> if {
+        secret -> hmac384.create => hasher!
+        hasher! -> update(given)
+        hasher! -> finish => code
+        report(code, expected)
+    }
+    operation == "hkdf-sha256" -> if { report(secret -> hkdf.expand42(given), expected) }
+    operation == "hkdf-sha384" -> if { report(secret -> hkdf384.expand48(given), expected) }
+    operation == "tls13-handshake" -> if {
+        secret -> tls13.deriveHandshakeFromHash(given) => secrets
+        report(secrets.mainSecret, expected)
+    }
+    operation == "chacha20-poly1305" -> if {
+        aead.prepare(fixed32(secret)) => key
+        key -> seal([7; 12], given, given) => sealed
+        report(sealed.tag, expected)
+    }
+    # The secret of the next two operations is where a wrong tag differs from the
+    # right one.
+    operation == "chacha20-poly1305-tag" -> if {
+        aead.prepare([7; 32]) => key
+        key -> open([7; 12], given, [], fixed16(secret)) -> when {
+            Plaintext(_) { report([1], expected) }
+            InvalidTag(_) { report([0], expected) }
+        }
+    }
+    operation == "gcm-tag" -> if {
+        gcm.prepare([7; 16]) => key
+        key -> open([7; 12], given, [], fixed16(secret)) -> when {
+            Plaintext(_) { report([1], expected) }
+            InvalidTag(_) { report([0], expected) }
+        }
+    }
+    # The AES key stays the same, because table-based AES is not constant-time.
+    operation == "ghash" -> if {
+        gcm.prepare([7; 16]) => key
+        key -> seal([7; 12], secret, given) => sealed
+        report(sealed.tag, expected)
+    }
+    operation == "x25519" -> if { report(secret -> x25519.scalarMultiply(given), expected) }
+    operation == "x25519-public" -> if { report(secret -> x25519.publicKey, expected) }
+    operation == "ed25519-public" -> if {
+        secret -> ed25519.publicKey -> when {
+            Ok(key) { report(key, expected) }
+            Err(_) { "error" -> println }
+        }
+    }
+    operation == "ed25519-sign" -> if {
+        secret -> ed25519.sign(given) -> when {
+            Ok(signature) { report(signature, expected) }
+            Err(_) { "error" -> println }
+        }
+    }
+    operation == "p256-public" or operation == "p256-agree" or operation == "p256-sign"
+        -> if {
+            p256.preparePrivateKey(secret) -> when {
+                Ok(key) {
+                    operation == "p256-public" -> if {
+                        key -> publicKey => own
+                        report(own -> encode, expected)
+                    }
+                    operation == "p256-agree" -> if { agree(key, given, expected) }
+                    operation == "p256-sign" -> if { signP256(key, given, expected) }
+                }
+                Err(_) { "scalar" -> println }
+            }
+        }
+}

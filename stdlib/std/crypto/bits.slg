@@ -3,6 +3,10 @@ namespace std.crypto.bits
 # Crypto code keeps bit manipulation explicit in Sollang until bitwise numeric
 # operators become part of the language contract. These functions intentionally
 # operate on fixed-width UInt32 values, whose arithmetic wraps modulo 2^32.
+#
+# The shifts and rotations divide only by constant powers of two, which needs no
+# division instruction. The time of such an instruction can depend on the value.
+# Their steps depend on the count, which must be public, and not on the value.
 impl UInt32 {
     public powerOfTwo: self -> UInt32 {
         UInt32(1) => value!
@@ -47,17 +51,15 @@ impl UInt32 {
         4_294_967_295 - self
     }
 
+    # Zero for a count of 32 or more.
     public shiftRight: self, count: UInt32 -> UInt32 {
-        self / (count -> powerOfTwo)
+        UInt32(UInt64(self) * (32 - UInt64(count) -> powerOfTwo64) / 4_294_967_296)
     }
 
+    # Rotates by the count modulo 32.
     public rotateRight: self, count: UInt32 -> UInt32 {
-        count % 32 => normalized
-        normalized == 0 -> if { self } else {
-            normalized -> powerOfTwo => lowDivisor
-            32 - normalized -> powerOfTwo => highPlace
-            self / lowDivisor + (self % lowDivisor) * highPlace
-        }
+        UInt64(self) * (32 - UInt64(count % 32) -> powerOfTwo64) => moved
+        UInt32(moved / 4_294_967_296 + moved % 4_294_967_296)
     }
 }
 
@@ -111,16 +113,22 @@ impl UInt64 {
         18_446_744_073_709_551_615 - self
     }
 
+    # Zero for a count of 64 or more.
     public shiftRight64: self, count: UInt64 -> UInt64 {
-        self / (count -> powerOfTwo64)
+        count > 63 -> if { zero64() -> return }
+        self => value!
+        count / 32 == 1 -> if { value! / 4_294_967_296 => value! }
+        count / 16 % 2 == 1 -> if { value! / 65_536 => value! }
+        count / 8 % 2 == 1 -> if { value! / 256 => value! }
+        count / 4 % 2 == 1 -> if { value! / 16 => value! }
+        count / 2 % 2 == 1 -> if { value! / 4 => value! }
+        count % 2 == 1 -> if { value! / 2 => value! }
+        value!
     }
 
+    # Rotates by the count modulo 64.
     public rotateRight64: self, count: UInt64 -> UInt64 {
         count % 64 => normalized
-        normalized == 0 -> if { self } else {
-            normalized -> powerOfTwo64 => lowDivisor
-            64 - normalized -> powerOfTwo64 => highPlace
-            self / lowDivisor + (self % lowDivisor) * highPlace
-        }
+        (self -> shiftRight64(normalized)) + self * (64 - normalized -> powerOfTwo64)
     }
 }

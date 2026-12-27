@@ -14,69 +14,66 @@ public struct Key {
     public hashSubkey: [UInt8; 16]
 }
 
-struct BlockValue {
-    bytes: [UInt8; 16]
-}
-
-zeroBlock: -> BlockValue {
-    BlockValue { bytes: [0; 16] }
-}
-
-xorByte left: UInt8, right: UInt8 -> UInt8 {
-    UInt8(UInt32(left) -> bits.xor(UInt32(right)))
-}
-
 xorBlock left: [UInt8; 16], right: [UInt8; 16] -> [UInt8; 16] {
-    zeroBlock().bytes => output!
+    [UInt8(0); 16] => output!
     0 => index!
     index! < 16 -> while {
-        xorByte(left[index!], right[index!]) => output![index!]
+        UInt8(UInt32(left[index!]) -> bits.xor(UInt32(right[index!]))) => output![index!]
         index! + 1 => index!
     }
     output!
 }
 
+word64 bytes: [UInt8; 16], offset: Int -> UInt64 {
+    UInt64(0) => word!
+    0 => index!
+    index! < 8 -> while {
+        word! * 256 + UInt64(bytes[offset + index!]) => word!
+        index! + 1 => index!
+    }
+    word!
+}
+
+# The GHASH product in GF(2^128). All 128 bits of `left` take the same steps: a
+# mask of all ones or all zeros selects the multiple of `right`, and another
+# product selects the reduction by x^128 + x^7 + x^2 + x + 1.
 multiply left: [UInt8; 16], right: [UInt8; 16] -> [UInt8; 16] {
-    zeroBlock().bytes => product!
-    zeroBlock().bytes => multiplicand!
-    0 => copyIndex!
-    copyIndex! < 16 -> while {
-        right[copyIndex!] => multiplicand![copyIndex!]
-        copyIndex! + 1 => copyIndex!
-    }
-    0 => bitOffset!
-    bitOffset! < 128 -> while {
-        bitOffset! / 8 => byteIndex
-        7 - bitOffset! % 8 => shift
-        (UInt32(left[byteIndex]) / (UInt32(shift) -> bits.powerOfTwo)) % 2 == 1
-            -> if {
-                0 => xorIndex!
-                xorIndex! < 16 -> while {
-                    xorByte(product![xorIndex!], multiplicand![xorIndex!]) => product![xorIndex!]
-                    xorIndex! + 1 => xorIndex!
-                }
-            }
-        multiplicand![15] % 2 => leastSignificant
-        UInt8(0) => carry!
-        0 => shiftIndex!
-        shiftIndex! < 16 -> while {
-            multiplicand![shiftIndex!] => current
-            UInt8(UInt32(current) / 2 + UInt32(carry!) * 128) => multiplicand![shiftIndex!]
-            UInt8(UInt32(current) % 2) => carry!
-            shiftIndex! + 1 => shiftIndex!
+    right -> word64(0) => high!
+    right -> word64(8) => low!
+    UInt64(0) => productHigh!
+    UInt64(0) => productLow!
+    0 => byteIndex!
+    byteIndex! < 16 -> while {
+        UInt64(left[byteIndex!]) => remaining!
+        0 => bitIndex!
+        bitIndex! < 8 -> while {
+            remaining! / 128 * 18_446_744_073_709_551_615 => mask
+            remaining! * 2 % 256 => remaining!
+            productHigh! -> bits.xor64(high! -> bits.and64(mask)) => productHigh!
+            productLow! -> bits.xor64(low! -> bits.and64(mask)) => productLow!
+            low! % 2 * 16_212_958_658_533_785_600 => reduction
+            low! / 2 + high! % 2 * 9_223_372_036_854_775_808 => low!
+            high! / 2 -> bits.xor64(reduction) => high!
+            bitIndex! + 1 => bitIndex!
         }
-        leastSignificant == 1 -> if {
-            xorByte(multiplicand![0], 225) => multiplicand![0]
-        }
-        bitOffset! + 1 => bitOffset!
+        byteIndex! + 1 => byteIndex!
     }
-    product!
+    [UInt8(0); 16] => output!
+    7 => outputIndex!
+    outputIndex! >= 0 -> while {
+        UInt8(productHigh! % 256) => output![outputIndex!]
+        UInt8(productLow! % 256) => output![outputIndex! + 8]
+        productHigh! / 256 => productHigh!
+        productLow! / 256 => productLow!
+        outputIndex! - 1 => outputIndex!
+    }
+    output!
 }
 
 absorb hashSubkey: [UInt8; 16], state: mut [UInt8; 16], bytes: [UInt8] -> Unit {
     0 => offset!
     offset! < (bytes -> len) -> while {
-        zeroBlock().bytes => block!
+        [UInt8(0); 16] => block!
         0 => blockIndex!
         blockIndex! < 16 and offset! + blockIndex! < (bytes -> len)
             -> while {
@@ -105,10 +102,10 @@ writeBitLength lengthBlock: mut [UInt8; 16], offset: Int, byteLength: UIntSize -
 }
 
 ghash hashSubkey: [UInt8; 16], aad: [UInt8], ciphertext: [UInt8] -> [UInt8; 16] {
-    zeroBlock().bytes => state!
+    [UInt8(0); 16] => state!
     absorb(hashSubkey, state!, aad)
     absorb(hashSubkey, state!, ciphertext)
-    zeroBlock().bytes => lengths!
+    [UInt8(0); 16] => lengths!
     writeBitLength(lengths!, 0, UIntSize(aad -> len))
     writeBitLength(lengths!, 8, UIntSize(ciphertext -> len))
     xorBlock(state!, lengths!) => mixed
@@ -130,7 +127,7 @@ incrementCounter counter: mut [UInt8; 16] -> Unit {
 }
 
 initialCounter iv: [UInt8; 12] -> [UInt8; 16] {
-    zeroBlock().bytes => initialBlock!
+    [UInt8(0); 16] => initialBlock!
     0 => index!
     index! < 12 -> while {
         iv[index!] => initialBlock![index!]
@@ -142,13 +139,13 @@ initialCounter iv: [UInt8; 12] -> [UInt8; 16] {
 
 public prepare key: [UInt8; 16] -> Key {
     key -> aes128.prepare => cipher
-    cipher -> encryptBlock(zeroBlock().bytes) => hashSubkey
+    cipher -> encryptBlock([0; 16]) => hashSubkey
     Key { cipher: cipher, hashSubkey: hashSubkey }
 }
 
 public prepare256 key: [UInt8; 32] -> Key {
     key -> aes128.prepare256 => cipher
-    cipher -> encryptBlock(zeroBlock().bytes) => hashSubkey
+    cipher -> encryptBlock([0; 16]) => hashSubkey
     Key { cipher: cipher, hashSubkey: hashSubkey }
 }
 
@@ -156,7 +153,8 @@ verifyTag expected: [UInt8; 16], actual: [UInt8; 16] -> Bool {
     UInt32(0) => difference!
     0 => index!
     index! < 16 -> while {
-        difference! + UInt32(xorByte(expected[index!], actual[index!])) => difference!
+        UInt32(expected[index!]) -> bits.xor(UInt32(actual[index!])) => byteDifference
+        difference! + byteDifference => difference!
         index! + 1 => index!
     }
     difference! == 0
@@ -173,7 +171,7 @@ impl Key {
             0 => blockIndex!
             blockIndex! < 16 and offset! + blockIndex! < (plaintext -> len)
                 -> while {
-                    ciphertext! -> push(xorByte(plaintext[offset! + blockIndex!], encryptedCounter[blockIndex!]))
+                    ciphertext! -> push(UInt8(UInt32(plaintext[offset! + blockIndex!]) -> bits.xor(UInt32(encryptedCounter[blockIndex!]))))
                     blockIndex! + 1 => blockIndex!
                 }
             offset! + 16 => offset!
@@ -202,7 +200,7 @@ impl Key {
             0 => blockIndex!
             blockIndex! < 16 and offset! + blockIndex! < (ciphertext -> len)
                 -> while {
-                    plaintext! -> push(xorByte(ciphertext[offset! + blockIndex!], encryptedCounter[blockIndex!]))
+                    plaintext! -> push(UInt8(UInt32(ciphertext[offset! + blockIndex!]) -> bits.xor(UInt32(encryptedCounter[blockIndex!]))))
                     blockIndex! + 1 => blockIndex!
                 }
             offset! + 16 => offset!

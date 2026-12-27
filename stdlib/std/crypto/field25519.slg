@@ -1,8 +1,13 @@
 namespace std.crypto.field25519
 
+import std.crypto.bits as bits
+
 # Shared arithmetic for X25519 and Ed25519. Field elements use sixteen
 # little-endian base-2^16 limbs. The top limb has fifteen significant bits
 # because p = 2^255 - 19. Products fit UInt64 before 2^256 == 38 reduction.
+# Every operation takes the same steps and reads the same memory for all field
+# elements. Only public loop counters and the public inversion exponent decide a
+# branch or an index.
 
 public zeros: -> [UInt64; 16] => [0; 16]
 
@@ -43,54 +48,42 @@ impl [UInt64; 16] {
         }
     }
 
+    # The canonical limbs of the same field element, for limbs below 2^63. Two
+    # carry passes bring the value below 2^255. Adding 19 then carries into bit
+    # 255 exactly when the value is not below p, and that bit selects the
+    # subtraction of p as an addition of 19 modulo 2^255.
     public normalize: mut self -> Unit {
-        0 => pass!
-        pass! < 4 -> while {
-            0 => index!
-            index! < 15 -> while {
-                self[index!] / 65_536 => carry
-                self[index!] % 65_536 => self[index!]
-                self[index! + 1] + carry => self[index! + 1]
-                index! + 1 => index!
-            }
-            self[15] / 32_768 => overflow
-            self[15] % 32_768 => self[15]
-            self[0] + overflow * 19 => self[0]
-            pass! + 1 => pass!
+        self -> carry
+        self -> carry
+        UInt64(19) => probe!
+        0 => probeIndex!
+        probeIndex! < 15 -> while {
+            (self[probeIndex!] + probe!) / 65_536 => probe!
+            probeIndex! + 1 => probeIndex!
         }
+        (self[15] + probe!) / 32_768 * 19 => added!
+        0 => index!
+        index! < 15 -> while {
+            self[index!] + added! => limb
+            limb % 65_536 => self[index!]
+            limb / 65_536 => added!
+            index! + 1 => index!
+        }
+        (self[15] + added!) % 32_768 => self[15]
+    }
 
-        true => greaterOrEqual!
-        false => decided!
-        15 => compareIndex!
-        compareIndex! >= 0 -> while {
-            compareIndex! == 0 -> if { UInt64(65_517) } else {
-                compareIndex! == 15 -> if { UInt64(32_767) } else { UInt64(65_535) }
-            } => primeLimb
-            not decided! and self[compareIndex!] != primeLimb
-                -> if {
-                    self[compareIndex!] > primeLimb => greaterOrEqual!
-                    true => decided!
-                }
-            compareIndex! - 1 => compareIndex!
+    carry: mut self -> Unit {
+        UInt64(0) => carried!
+        0 => index!
+        index! < 15 -> while {
+            self[index!] + carried! => limb
+            limb % 65_536 => self[index!]
+            limb / 65_536 => carried!
+            index! + 1 => index!
         }
-        greaterOrEqual! -> if {
-            UInt64(0) => borrow!
-            0 => subtractIndex!
-            subtractIndex! < 16 -> while {
-                subtractIndex! == 0 -> if { UInt64(65_517) } else {
-                    subtractIndex! == 15 -> if { UInt64(32_767) } else { UInt64(65_535) }
-                } => primeLimb
-                primeLimb + borrow! => removed
-                self[subtractIndex!] >= removed -> if {
-                    self[subtractIndex!] - removed => self[subtractIndex!]
-                    0 => borrow!
-                } else {
-                    self[subtractIndex!] + 65_536 - removed => self[subtractIndex!]
-                    1 => borrow!
-                }
-                subtractIndex! + 1 => subtractIndex!
-            }
-        }
+        self[15] + carried! => top
+        top % 32_768 => self[15]
+        self[0] + top / 32_768 * 19 => self[0]
     }
 }
 
@@ -197,12 +190,12 @@ impl [UInt64] {
     public equal: self, right: [UInt64] -> Bool {
         self -> encode => leftBytes
         right -> encode => rightBytes
-        true => same!
+        UInt32(0) => difference!
         0 => index!
         index! < 32 -> while {
-            leftBytes[index!] == rightBytes[index!] -> unless { false => same! }
+            difference! + (UInt32(leftBytes[index!]) -> bits.xor(UInt32(rightBytes[index!]))) => difference!
             index! + 1 => index!
         }
-        same!
+        difference! == 0
     }
 }

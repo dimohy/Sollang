@@ -2935,8 +2935,7 @@ ChaCha20-Poly1305/SHA-256. `seal(type, content)` emits a full TLSCiphertext
 record with at most 16,384 content bytes. `open(header, payload)` authenticates
 the five-byte header and its declared ciphertext payload before returning
 owned content with padding removed. Both operations return TLS alert
-descriptions on error. The version in the header has no other meaning than its
-part in the authentication. Use independent instances for read and write, treat
+descriptions on error. Use independent instances for read and write, treat
 record errors as fatal to the connection, and consume the old instance via
 `update()` to derive the next traffic secret and reset the record sequence.
 `rekey()` performs the same change in place on a mutable instance.
@@ -2967,41 +2966,25 @@ a caller-supplied entry limit and checks the exact framing and handshake
 body limit. An empty list is structurally valid; the handshake caller
 checks the request context, which peer may send an empty list, and trust.
 `CertificateMessage.verifyServerIdentity` requires an empty request context
-and a nonempty list that starts with the server's own certificate, and
-validates the server name and a chain against the caller's trust store and
-time. The other entries may be in any order and may include certificates that
-the chain does not need; one that does not decode is passed over. A failure is
-an RFC 8446 alert: 47 for a request context, 50 for an empty list, 43 for a
-needed key, signature algorithm, or critical extension that is not supported,
-45 for a certificate that has expired or is not valid yet, 48 for an unknown
-issuer, and 42 for every other refusal, also for a needed signature with MD5 or
-SHA-1 and when the missing issuer may be the entry that does not decode. The
-resulting `ServerIdentity` is not proof that the peer holds the key.
-`ServerIdentity.verifySignature` requires an offered scheme and verifies
-CertificateVerify against the validated leaf key and the supplied handshake
-transcript hash. The handshake caller still checks which per-certificate
-extensions were offered and verifies Finished before accepting application
-data.
+and a nonempty DER chain, and validates the server name and chain against
+the caller's trust store and time. The resulting `ServerIdentity` is not
+proof that the peer holds the key. `ServerIdentity.verifySignature` requires
+an offered scheme and verifies CertificateVerify against the validated
+leaf key and the supplied handshake transcript hash. The handshake caller
+still checks which per-certificate extensions were offered and verifies
+Finished before accepting application data.
 `CertificateRequest` preserves its request context and extension vector;
 `decodeCertificateRequest` checks exact framing and rejects repeated
 extensions, and `encode` writes the same body without the handshake header.
 `std.net.tls.hello` decodes and encodes TLS 1.3 ClientHello and ServerHello
-bodies without the outer handshake header. It checks the session ID length,
-cipher-suite and compression vector framing, and exact extension lengths,
-rejecting repeated extensions. It preserves suite values
+bodies without the outer handshake header. It checks the legacy version and
+compression fields, session ID length, cipher-suite vector framing, and exact
+extension lengths, rejecting repeated extensions. It preserves suite values
 and extension order, including unknown extensions, for the handshake state
 to apply its negotiation rules.
-A hello from before TLS 1.3 decodes as well, with no extensions when it ends
-without them, so that the version checks can tell it apart. In a client hello
-that offers TLS 1.3, and in a server hello with a version extension, compression
-gives alert 47 and a legacy version up to SSL 3.0 alert 70. Every other legacy
-version is ignored.
 `ClientHello.offersTls13` checks the version vector without assuming which
 version is listed first; a missing extension does not offer TLS 1.3.
-`ServerHello.requireTls13` requires an exact TLS 1.3 selection. A missing
-extension gives alert 70, or 47 when the random value ends with the mark by which
-a server that supports TLS 1.3 reports a downgrade. Another version gives alert
-47.
+`ServerHello.requireTls13` requires an exact TLS 1.3 selection.
 `ServerHello.isRetry` recognizes the HelloRetryRequest random, and
 `retryGroup` reads a retry's two-byte selected group if its key-share
 extension is present. The caller still enforces the retry sequence and
@@ -3017,15 +3000,13 @@ against `supported_groups` and validates the selected share.
 profile with the ClientHello sent on that connection. It checks the negotiated
 TLS version, legacy session ID echo, supported and offered cipher suite, and
 whether the selected group was both advertised and sent as a client key share.
-An extension that the client did not send gives alert 110, and a repeated one or
-one of another message alert 47. The result carries the
+It rejects repeated or unpermitted server extensions. The result carries the
 decoded record suite and peer share. The key exchange validates the peer key
 material, and a handshake that received a retry also checks consistency with
 that retry.
 `ServerHello.validateTcpRetry` checks the retry against the original
 ClientHello. A group request must name an advertised group for which the client
-sent no share. A cookie, which the client did not have to offer, must contain a
-nonempty, exactly framed opaque value.
+sent no share. A cookie must contain a nonempty, exactly framed opaque value.
 At least one request must change the next ClientHello. The returned
 `RetrySelection` retains the suite, optional group, and exact cookie
 extension bytes. `ServerHello.validateTcpAfterRetry` checks the cookie echo,
@@ -3045,9 +3026,8 @@ length without changing the existing list. `KeyShare.clientHello` builds the
 certificate-based TCP offer with the supplied 32-byte random, an empty legacy
 session ID, all three record suites, X25519 and P-256, one public share and
 the five implemented CertificateVerify schemes. An empty server name omits
-SNI; a nonempty name must be an ASCII DNS hostname and no IP literal. Its labels
-may contain underscores, and one trailing dot is left out of the extension. An
-empty ALPN list omits the extension. The complete extension
+SNI; a nonempty name must be an ASCII DNS hostname with no trailing dot or
+IP literal. An empty ALPN list omits the extension. The complete extension
 vector must fit its 16-bit length.
 `std.net.tls.client.start(serverName, protocols, group)` generates both
 the random and a fresh private share using the OS random source. `Offer.message`
@@ -3058,8 +3038,7 @@ ClientHello and ServerHello handshake messages determine the handshake traffic
 keys. `ServerFlight.receive(header, payload, verifier)` processes one server
 record against a `Verifier` that holds the trust store, expected host name
 and Unix time. It drops only the exact compatibility change_cipher_spec
-record, under any record version, and otherwise requires protected handshake
-records. It reassembles
+record and otherwise requires protected handshake records. It reassembles
 fragmented or coalesced handshake messages and enforces the order
 EncryptedExtensions, an optional CertificateRequest, Certificate,
 CertificateVerify and Finished. EncryptedExtensions must satisfy
@@ -3069,8 +3048,7 @@ with `verifyServerIdentity`. CertificateVerify must use an offered scheme and
 verify against the leaf key. Finished must match the server handshake traffic
 secret. `receive` returns `true` once Finished verifies; handshake bytes left
 after Finished, an unexpected record or message, and every other failure are
-terminal, and later calls return the same alert. A message that may not come
-now is refused at its first byte. A protected alert record
+terminal, and later calls return the same alert. A protected alert record
 ends the flight with that description, which `peerAlert` reports.
 `ServerFlight.complete` consumes a verified flight. It returns the client's
 final protected handshake record, which contains an empty Certificate when the
@@ -3091,25 +3069,12 @@ framed, and an early_data extension must carry a four-byte limit. KeyUpdate
 needs a one-byte value of 0 or 1 and must end its record; it switches the
 read key, and a request makes the next `seal` return a KeyUpdate record
 before its data. `Session.update(request)` seals a KeyUpdate and switches the
-write key. A KeyUpdate that is itself a request does not settle the answer that
-this side owes. `Session.close` seals close_notify; later `seal`, `update` and
+write key. `Session.close` seals close_notify; later `seal`, `update` and
 `close` calls fail with alert 80 while `open` continues. Any other
 post-handshake message, including CertificateRequest, is unexpected. Any
 other alert is fatal and reported by `peerAlert`. Record, message, alert and
 sealing errors are terminal, and later calls return the same alert. The
 socket is not handled at this layer.
-The host of a `Verifier` is a DNS name or a numeric address without brackets and
-port. `serverNameFor(host)` returns what `start` may tell the server about it: the
-name itself, or nothing for a numeric address, which only the certificate has to
-contain. The same handshake serves QUIC without records (RFC 9001).
-`Offer.forQuic(parameters)` adds the transport parameters to an offer and leaves
-TLS_AES_128_GCM_SHA256 as its only suite. `ServerFlight.quicHandshake` returns the
-handshake traffic secrets, and `receiveQuic(bytes, verifier)` takes the octets of
-CRYPTO frames in the place of records. `completeQuic` returns the last message of
-the client, the application traffic secrets, the ALPN name and the transport
-parameters of the server. It fails with alert 120 when the server has selected no
-name. `checkQuicTicket(body)` checks a NewSessionTicket and returns `false` for an
-early_data limit that QUIC does not allow.
 For a HelloRetryRequest, `Offer.retry` consumes the initial offer and
 returns a `RetriedOffer`. A cookie-only retry retains the private share;
 a group request generates a fresh share in precisely that group. Send
@@ -3134,27 +3099,22 @@ extensions fall outside this profile.
 `std.net.tls.framing` incrementally separates TLS records (five-byte header)
 and handshake messages (four-byte header) across fragmented or coalesced input.
 An `Inbox` returns `Pending` until a frame is available, then returns its
-original header and owned body. `nextKind` returns the kind of the next frame as
-soon as its first byte has arrived. The record inbox accepts two maximum-size
+original header and owned body. The record inbox accepts two maximum-size
 TLSCiphertext records. The handshake inbox is bounded to the configured
 message body limit plus one header and one maximum plaintext fragment.
-Overflow produces a terminal error, which is alert 22 for a record that is too
-long and alert 50 for such a message. Framing does not authenticate records
+Overflow produces a terminal error. Framing does not authenticate records
 or enforce the handshake sequence.
 `std.net.tls.stream` runs the TLS 1.3 client handshake on a connected
 `TcpStream`. `clientOptions(trust, protocols)` offers X25519 first and accepts
-P-256 through HelloRetryRequest; `group` may be changed. `connect` and `accept`
-switch `TCP_NODELAY` on, because the stream hands whole records to the transport.
+P-256 through HelloRetryRequest; `group` may be changed.
 `ClientOptions.connect(transport, host, unixSeconds, control)` consumes the
 transport. The certificate must chain to `trust`, be valid at `unixSeconds`
-and name `host`, which may end with a dot; a numeric host is checked but never
-sent as SNI. Nothing falls back to an older version or to plain TCP. A server
-that selects an older version fails with `Local(70)`, or with `Local(47)` when
-its hello marks a downgrade. The resulting `Stream` owns the transport.
+and name `host`; a numeric host is checked but never sent as SNI. Nothing falls
+back to an older version or to plain TCP. A server that selects an older version
+fails with `Local(70)`. The resulting `Stream` owns the transport.
 A `Control` carries one absolute deadline for a whole call and a copied
 cancellation. Only a cancellation requested before the call is observed; the
-deadline also ends a call that is waiting. It may be any time in the future, but
-a send that makes no progress for 24 days fails with `TimedOut` before that.
+deadline also ends a call that is waiting.
 `Stream.readAppend(output, maxBytes, control)` returns between one byte and
 `maxBytes`, and zero only after close_notify. A transport that ends earlier is
 `Truncated`. `Local(n)` and `Peer(n)` carry the alert that this side found or the
@@ -3163,75 +3123,18 @@ send and handshake error is final, and later calls return `Closed`.
 `sendAll` returns when all bytes were handed to the transport; after an error an
 unknown prefix may have arrived. `shutdown` sends close_notify and leaves reading
 open. `close` never waits: it sends close_notify only when the transport accepts
-it at once, then closes the transport. A read that was cancelled, reached its
-deadline or found the transport ended does not prevent this close_notify.
+it at once, then closes the transport.
 Each direction changes its key after `rekeyAfterRecords` records, by default
-1,048,576; a number below 1 or above 8,388,608 is `InvalidOptions`. At most one
-KeyUpdate request is outstanding, and none follows
-close_notify in either direction. A request that is due waits until the
-transport accepts it at once, so a peer that does not read cannot stop this side
-from reading. At most 32 consecutive records without application data are
-accepted. Each hello and each encrypted flight may take 4,096 records
-altogether, of which 32 may be compatibility records, also between the parts of
-a message.
+1,048,576. At most one KeyUpdate request is outstanding, and none follows
+close_notify in either direction. At most 32 consecutive records without
+application data are accepted, 32 compatibility records in the server flight,
+and 4,096 records in that flight altogether.
 `isIdle` tells whether another request may use the connection. It processes
 tickets and key updates that already arrived and never waits. Unread or
 unrequested data, a partial record or message, the peer's close_notify and an
-expired control return false. The stream must then be closed, and `close` still
-sends close_notify unless an alert already reported a failure.
-`hasArrived` tells whether application data or its end has arrived, so that
-`readAppend` returns it without waiting. It processes the tickets and key updates
-in front of it. A record or message of which only a part has arrived is no
-failure here. `sendUntilInput(bytes, start, control)` sends application data from
-the position `start` until the peer sends some, and returns the position up to
-which it was sent. It looks for input before each record and waits at most a
-tenth of a second for room before it looks again. When the transport fails while
-data of the peer can still be read, it returns the position as well, and only a
-later attempt to send fails. `sendFrom` is `sendAll` for the bytes from a position.
-Three calls are for a program that must not wait while it sends. `sendReady(bytes,
-start)` sends as far as the transport takes the bytes now and returns the position up
-to which the stream has taken them. The transport can have taken a part of the last
-record only. Then `hasUnsent` is true, and the next call of `sendReady` sends the rest
-first, also one without new bytes. After a failure of the transport nothing can be
-sent any more, but what the peer has sent can still be read. `awaitReady(interest,
-control)` waits until something of the peer has arrived, until the transport takes
-more, or for either of them. None of its errors ends the stream, so a program can wait
-again after `TimedOut` and `Cancelled`. `isIdle` is false while `hasUnsent` is true.
-`closeAfterPeer(control)` sends close_notify, stops sending and discards what the peer
-still sends until the peer closes, `control` expires or 1 MiB has arrived, because
-closing a socket with unread input can destroy what the peer has not read yet.
-`leave()` does the same in steps that never wait. It returns true when the peer has
-ended its side or the transport has failed, so that `close` loses nothing more. Before
-the next step the program waits with `awaitReady`, for room as well while `hasUnsent`
-is true. After the first step nothing else can be sent or read.
-`refuse(alert)` closes the stream with a fatal alert of the program, such as 120 for a
-protocol that it does not serve. It does not wait, so a peer that is still sending can
-miss the alert.
+expired control return false.
 `std.net.tls.client.Session` exposes `openedRecords`, `sealedRecords`,
 `awaitingUpdate` and `midMessage` for these decisions.
-`ServerOptions.accept(transport, control)` runs the server side on an accepted
-`TcpStream` and returns the same `Stream` once the client Finished is verified.
-The server prefers AES-128-GCM, then AES-256-GCM, then ChaCha20-Poly1305, and
-X25519 to P-256. It sends one HelloRetryRequest to a client that supports one of
-these groups but sent no share for it. `serverOptions(identity, protocols)`
-selects the first of `protocols` that the client offers. An offer without a
-common protocol fails with alert 120, and `alpn` decides whether a client
-without ALPN is accepted.
-A hello that does not offer TLS 1.3 fails with alert 70, whatever its legacy
-fields say. A second ClientHello must repeat what the server negotiates with;
-padding, pre-shared keys and extensions of other specifications may change.
-The server never resumes a session. It skips up to 16,384 bytes of the early
-data that a client sent with its first hello, counted without the record
-protection, and refuses more with alert 10. The client is not asked for a
-certificate.
-`std.net.tls.server.identity(chain, key)` takes at most eight DER certificates,
-leaf first, and an Ed25519 or P-256 private key. The leaf must hold the public
-half of the key, otherwise the result is `KeyMismatch`. It must be an X.509 v3
-certificate whose key usage and extended key usage, where present, allow TLS
-server authentication, otherwise the result is `NotForServers`. The other
-certificates are sent as they are, because only the client's trust store decides
-about them. An extension of a chain entry, such as an OCSP response in
-`status_request`, is sent only to a client whose hello has that extension.
 `std.net.tls.key_share` supports the X25519 (29) and secp256r1 (23) TLS
 groups. `Group.generate` uses secure randomness; `Local.publicKey` returns
 the wire-format public share, and `Local.agree` consumes the private share
@@ -3862,18 +3765,12 @@ invent timeout and cancellation policy. Those remain explicit higher layers.
 A field value or reason phrase may hold octets that are not text. `fieldValue`
 and `reasonText` return `Result<Text, Error>`: a value that is not UTF-8 is an
 error at its first such octet, and `fieldValueBytes` returns the octets of any
-value. `fieldValueHasToken` ignores empty list elements. `allowsPersistence`
-tells whether the connection may stay open after the message: a `close` option
-ends it, and HTTP/1.0 needs a `keep-alive` option and no `Transfer-Encoding`.
-`RequestHead.expectsContinue` tells whether the client may wait for a 100
-(Continue) response before it sends the content.
+value. `fieldValueHasToken` ignores empty list elements.
 `parseRequestBytesRange(bytes, start, length)` parses a range in place; the
 positions in the head and in an error count from the start of `bytes`.
-A client that receives `ObsoleteLineFolding` calls `head! -> http.unfoldLines(offset)`
-on the buffered octets, which replaces the folding by spaces, and parses again. It
-returns `false` when the folded line continues no field or `offset` is not inside
-the head. A line feed without a carriage return stays, so parsing the head again
-refuses it.
+A client that receives `ObsoleteLineFolding` calls `unfoldLines(bytes, offset)`,
+which replaces the folding in the buffered head by spaces, and parses again. It
+returns `false` when the folded line continues no field.
 
 `std.net.http.response` provides the matching pure, bounded HTTP/1.x response-
 head writer. `ResponseLimits.policy` fixes the complete head, field count,
@@ -3883,17 +3780,13 @@ length, and connection mode before creating a mutable `ResponseWriter`.
 `ResponseWriter.field` preserves ordered duplicates but rejects invalid token
 names, invalid values, and caller-supplied `Content-Length`,
 `Transfer-Encoding`, `Connection`, or `Trailer`; framing fields have one owner.
-An `Upgrade` field gets the `upgrade` option that it needs in a `Connection` field
-of its own, which counts as one more field.
 Consuming `finish` appends the bounded automatic framing and yields a
 `ResponseHead`. Its head byte buffer transfers through consuming `intoBytes`
 without copying, while the body remains in caller-owned storage. HEAD and 304
 suppress body transmission while retaining representation length;
 informational and 204 responses omit Content-Length, and successful CONNECT is
-a tunnel. Method names are case-sensitive in every HTTP module, so `head` is an
-unknown method whose response has a body. This layer does not send bytes or own a
-socket, timeout, server loop, content decoder, TLS session, QUIC connection, or
-protocol upgrade.
+a tunnel. This layer does not send bytes or own a socket, timeout, server loop,
+content decoder, TLS session, QUIC connection, or protocol upgrade.
 
 `ResponsePolicy.chunkedResponse` builds an HTTP/1.1 `ChunkedWriter` for a
 response with a permitted body. It rejects HEAD, CONNECT, HTTP/1.0, 1xx,
@@ -3908,22 +3801,14 @@ or asterisk form. `RequestPolicy.request` validates the method-dependent form,
 version, authority, explicit body length, connection mode, and independent
 head limits before returning a mutable `RequestWriter`. Ordered application
 fields are appended with `field`; Host, Content-Length, Transfer-Encoding,
-Connection, and Trailer remain reserved to the framing owner. TE and Upgrade are
-reserved too because each needs an option in Connection, and so is Expect in a
-request without content. Exactly one Host follows the request line, before the
-application fields. Consuming `finish` emits the required Content-Length and
-connection field, and yields a `RequestHead` whose existing bytes transfer without
-a copy. POST, PUT, and PATCH without content state a Content-Length of 0; other
-methods without content send no such field. TRACE and CONNECT never have content,
-so a body length for them is an `InvalidContentLength` error.
-
-CONNECT requires authority-form with an explicit port, asterisk-form is
-OPTIONS-only, and fragments, user-info, controls, whitespace, targets that are
-not ASCII, and invalid schemes are rejected. The host of an authority is a
-registered name or IPv4 address in the characters of RFC 3986, or an IPv6 address
-without a zone in square brackets. The body remains caller-owned. This layer
-performs no network, DNS, TLS, redirect, decompression, timeout, cancellation, or
-protocol downgrade work.
+Connection, and Trailer remain reserved to the framing owner. Consuming
+`finish` emits exactly one Host, the required Content-Length and connection
+field, and yields a `RequestHead` whose existing bytes transfer without a
+copy. CONNECT requires authority-form with an explicit port, asterisk-form is
+OPTIONS-only, and fragments, user-info, controls, whitespace, and invalid
+schemes are rejected. The body remains caller-owned. This layer performs no
+network, DNS, TLS, redirect, decompression, timeout, cancellation, or protocol
+downgrade work.
 
 `std.net.quic.initial_engine` integrates the v1/v2 long-header parser, Initial key
 derivation, header protection, AEAD, packet-number restoration, CRYPTO frame,
@@ -4665,54 +4550,16 @@ before the next pipelined message. Consuming
 `finish` completes close-delimited response bodies and rejects incomplete
 fixed-length or chunked bodies. Preserve RFC precedence: reject simultaneous
 Transfer-Encoding and Content-Length, reject duplicate Content-Length under
-the strict security policy, give HEAD/1xx/204/304 no body, and expose successful
-CONNECT as a tunnel. The decoder validates chunk CRLF and trailers incrementally
-without retaining the complete encoded input. It still performs no socket I/O,
-content decoding, client pooling, server orchestration, timeout, redirect, retry,
-or cancellation.
-
-`chunked` is the only transfer coding that the decoder removes. The
-Transfer-Encoding fields of a request or response together must name it exactly
-once and without a parameter; empty list elements are ignored. Any other coding,
-or none, is an `InvalidTransferEncoding` error, so content never reaches the
-caller still encoded. Chunk extensions follow the RFC 9112 grammar, with optional
-whitespace around `;` and `=`, and have no effect. A trailer line that begins with
-whitespace continues the field before it. After a decoding error, every later
-`write` and `completion` returns the same error. A range that is not inside the
-input is refused without an effect on the decoder.
-
+the strict security policy, require final `chunked` for framed requests, give
+HEAD/1xx/204/304 no body, and expose successful CONNECT as a tunnel. The
+decoder validates chunk CRLF and trailers incrementally without retaining the
+complete encoded input. It still performs no socket I/O, content decoding,
+client pooling, server orchestration, timeout, redirect, retry, or cancellation.
 `BodyDecoder.completion()` performs the same terminal-framing check without
 consuming the decoder. Use it only when an affine aggregate such as
 `RequestBody` must validate one projected field and then move the complete
 aggregate exactly once; ordinary standalone decoder callers should keep using
 consuming `finish()`.
-
-## HTTP/1.x Server Requests
-
-`Connection.readRequest` returns only requests with a well-formed head, a valid Host
-and content whose end is certain. For any other request it sends an answer without
-content, closes the connection and returns the reason as `Error.Http`. The answer is
-414 for a target above the head or start line limit, 431 for fields above a limit,
-413 for a length above 2_147_483_647, and 400 for everything else: a malformed head,
-content without a certain end, or a Host that `RequestHead.validateHost` refuses. An
-HTTP/1.1 request needs one Host field and an HTTP/1.0 request has at most one. Its
-host and port can be empty; user information, an IPv6 zone, a future IP version and a
-port above 65535 are refused. The target can be any visible ASCII: whether its form
-fits the method is for the handler to decide.
-
-`RequestBody.readInto` answers content that is malformed or exceeds a limit of the
-policy in the same way: with 413, with 431 for trailers, or with 400. That includes a
-declared length above the policy, which is an error of the first `readInto`. The
-connection can then only close, and `finish` returns the same error. A handler that
-wants to answer itself can ask `policy -> request(request.head)` before `openBody`.
-There is no answer after a transport error, for a client that leaves, or when earlier
-responses still fill the send buffer. These answers have no Date field, because the
-functions have no `Clock` effect; an application with a clock adds the field to its
-own responses.
-
-When the client may wait for a 100 (Continue) response and none of the content has
-arrived, `readInto` sends that response before it waits for the content. A handler
-that answers without `openBody` sends the final response instead.
 
 ## HTTP/1.x Server Response Streaming
 
@@ -4727,35 +4574,6 @@ returns a reusable connection only after a complete persistent message.
 `abort()` closes without sending any more bytes. The single-buffer
 `Request.respond` checks the payload length before it commits the head.
 
-The head must answer the actual request, whatever method it was built for. A 1xx
-head is an `InvalidStatus` error, because a final response would still be missing.
-A body for a HEAD request is `ResponseBodyNotAllowed`, and a 2xx head for CONNECT
-is `TunnelUnavailable`. A head that was built for HEAD and states a length is a
-`BodyLengthMismatch` for any other method, unless its status is 304. In each case
-nothing is sent and the connection closes.
-
-The request can end a connection that the response head would keep. When
-`request.head -> allowsPersistence` is not `Ok(true)`, the whole response is sent,
-the connection closes, and the outcome is `Closed`. A program that asks first can
-build the head with `ConnectionMode.Close` and so announce the close.
-
-After a complete response the connection closes in stages (RFC 9112 section 9.6),
-because a reset could take the end of the response with it. The server ends its own
-side, discards what still arrives, and waits for the client to close:
-
-- up to about one second after a refusal, when content of the request is missing, or
-  when more input arrives during the wait;
-- up to about a tenth of a second when the client has sent more than the request, or
-  when the request allows another one, which can already be on its way;
-- not at all when the client has announced the end.
-
-The server counts these times in waits of ten milliseconds. A coarse system timer
-makes each wait longer, so a second becomes about 1.6 seconds on Windows, and more on
-a busy computer.
-
-After 1 MiB of further input, or less in many small parts, the server closes at once.
-`abort`, `Connection.close` and every error of a response close at once too.
-
 `Server.close()` closes the listener. `Server.shutdown(deadline)` also stops
 accepting connections and returns a `Drain` with one monotonic cutoff.
 Shutdown is cooperative. Accepted connections are separately owned. Pass
@@ -4763,9 +4581,7 @@ each outstanding sender and its exact unsent suffix to `Drain.finish`.
 This consumes the sender, checks the clock and updates the socket timeout
 before bounded writes. It closes the connection even when the original
 head allowed reuse. A wrong clock, timeout, length mismatch or socket error
-is a `DrainError`. The client gets waits for about a tenth of the time that is left
-to close, so the other responses keep theirs. The API cannot revoke independent
-owners held elsewhere.
+is a `DrainError`. The API cannot revoke independent owners held elsewhere.
 It does not schedule concurrent responses.
 
 `Request.beginChunked(head, maxBodyBytes, maxChunks)` checks the actual
@@ -4818,23 +4634,7 @@ explicit parsing, body, buffer, and idle-connection limits. Send an already
 prepared request with `pool! -> send(endpoint, head, body)`. An idle connection
 is eligible only when its numeric endpoint and the exact Host authority bytes
 match the request. The numeric endpoint includes the port and, for IPv6, its
-scope and flow information. Before an idle connection is used, the pool looks at
-its socket without waiting. A connection that the server has closed, on which
-data arrived without a request, or that has failed is closed, and the request
-uses another one. `send`, `sendBefore` and `beginSend` of a `Client` make the same
-check before every request, also before the first one. They report `PeerClosed`,
-`UnexpectedResponseBytes` or the socket error and send nothing, so bytes that
-arrived before a request are never taken as its response.
-
-Every way to receive a response skips the interim (1xx) responses before the
-final one. Each head must fit into `maxHeadBytes`. After 32 interim responses the
-next one is `InformationalResponseUnsupported`, and so is 101, because no request
-asks for an upgrade. The client sends the content of a request with
-`Expect: 100-continue` without waiting, so the 100 response that the server may
-send is skipped as well. Obsolete line folding in a response head is replaced by
-spaces before the head is used. New connections send small segments at once
-(`setNoDelay`), so the content of a request does not wait until the server has
-acknowledged its head.
+scope and flow information.
 
 The caller owns the resulting exchange and response body. After draining the
 body, pass its successful `finish()` outcome to `pool! -> retain(outcome)`.
@@ -4854,13 +4654,8 @@ an `std.io.async.Cancellation` value. Use
 for any new connection and the request write. Cancellation or expiration
 before checkout leaves idle connections in the pool. A controlled write uses
 the remaining time for each bounded write and advances by the bytes actually
-sent. A wait for the socket that makes no progress ends after 24 days, even when
-the deadline is later. Success restores the previous socket write timeout. A
-failure closes the transport without replaying the request. `sendBefore` of a
-`Client` and of a `Pool` looks for an early answer while it sends content, by the
-rules of the HTTPS client above, and does not send the rest of content that the
-server refuses. `send` and `beginSend` do not look for one, so they can fail with a
-socket error instead of returning such an answer.
+sent. Success restores the previous socket write timeout. A failure closes the transport without
+replaying the request.
 
 Use
 `exchange -> receiveBefore(control)` for the head and
@@ -4871,13 +4666,12 @@ and its `progress`. Pass the same deadline to bound multiple reads.
 A cancellation value with `requested: true` returns `Cancelled` before
 waiting. An elapsed deadline returns `TimedOut`. A deadline from a
 different clock returns `Deadline` with the clock error. The timed head
-read uses the remaining time for each fragment. A process that Linux stops and
-resumes during a controlled call goes on waiting for the remaining time.
-Successful operations restore the socket's previous read timeout. A failed
-operation consumes the exchange or reader and closes the transport. Pass the
-same control to the connect, send, and receive operations to share one deadline.
-Cancellation uses the supplied value and cannot interrupt a synchronous socket
-call in flight.
+read uses the remaining time for each fragment. Successful operations
+restore the socket's previous read timeout. A failed operation consumes
+the exchange or reader and closes the transport. Pass the same control to
+the connect, send, and receive operations to share one deadline. Cancellation
+uses the supplied value and cannot interrupt a synchronous socket call in
+flight.
 
 To read a response head that can be cancelled while it waits, call
 `exchange -> beginReceive(cancellation)`. It moves the exchange's transport to
@@ -4921,16 +4715,15 @@ and 308, `Refuse(Refusal)` for a rejected Location, or `Follow(RedirectStep)`.
 `Base` names the current scheme, authority, and origin-form target. The step
 borrows that base and the Location text; its next target is `pathPrefix`
 followed by `pathSuffix`, without the fragment. Relative references merge with
-the base directory, a query-only reference keeps the base path, and a reference
-that has only a fragment keeps the whole base target.
+the base directory, and a query-only reference keeps the base path.
 
 - `hop` must not be negative and must be below `maxHops`; the returned step
   carries `hop + 1`.
 - 303 changes the method to `GET` unless it is `HEAD`; 301 and 302 change only
   `POST` to `GET`; 307 and 308 preserve it. `dropsBody` reports the change.
-- Location must be visible ASCII. Userinfo, `.` or `..` path segments, an
-  authority without a host, and schemes other than `http` and `https` are
-  refused, not normalized.
+- Location must be visible ASCII. Userinfo, `.` or `..` path segments, an empty
+  authority, and schemes other than `http` and `https` are refused, not
+  normalized.
 - An HTTPS to HTTP step is refused unless `allowSchemeDowngrade` is set. A
   different scheme or authority, ignoring ASCII case and an explicit default
   port, is refused unless `allowCrossOrigin` is set. A cross-origin step sets
@@ -4942,11 +4735,10 @@ explicit policy; the client never decodes a body implicitly. A
 `DecodingPolicy` names `maxEncodedBytes`, `maxDecodedBytes`,
 `maxExpansionRatio`, `maxWindowBytes`, and which of gzip, br, and zstd it
 accepts. `acceptEncoding` returns the matching Accept-Encoding field value.
-`policy -> coding(value)` selects one Content-Encoding value: empty list elements
-are ignored, a value without a coding is `Identity`, tokens compare ASCII
-case-insensitively, and `x-gzip` is `Gzip`. More than one coding, a parameter, an
-unknown token, or a coding the policy does not accept is refused; stacked codings
-are never unwrapped.
+`policy -> coding(value)` selects one Content-Encoding value: an empty value is
+`Identity`, tokens compare ASCII case-insensitively, and `x-gzip` is `Gzip`.
+A comma-separated list, a parameter, an unknown token, or a coding the policy
+does not accept is refused; stacked codings are never unwrapped.
 
 - `policy -> decoder(coding)` returns an affine `ContentDecoder` that owns only
   the selected codec state.

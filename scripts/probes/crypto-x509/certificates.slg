@@ -1,0 +1,802 @@
+import std.crypto.ed25519
+import std.crypto.x509 as x509
+
+# Certificates written from their parts: what decodes, which seconds a validity
+# covers, which hosts a name entry matches and which paths lead to an anchor.
+
+errorName error: x509.Error -> Text => error -> when {
+    Malformed { "Malformed" }
+    UnsupportedAlgorithm { "UnsupportedAlgorithm" }
+    UnsupportedExtension { "UnsupportedExtension" }
+    InvalidKey { "InvalidKey" }
+    NotYetValid { "NotYetValid" }
+    Expired { "Expired" }
+    UnknownIssuer { "UnknownIssuer" }
+    InvalidSignature { "InvalidSignature" }
+    NotAuthority { "NotAuthority" }
+    PathLength { "PathLength" }
+    KeyUsage { "KeyUsage" }
+    NameMismatch { "NameMismatch" }
+    ChainTooLong { "ChainTooLong" }
+}
+
+nibble code: UInt8 -> UInt8 {
+    code >= 'a' -> if { code - 87 } else { code - 48 }
+}
+
+# DER in a short notation: hexadecimal octets, `[abc]` for text, `30(...)` for an
+# element with its content, and `*32` after an octet or an element to repeat it.
+struct Notation {
+    at: UIntSize
+}
+
+impl Notation {
+    read: mut self, text: Text -> [UInt8; ~] {
+        [UInt8; ~] => output!
+        self.at < (text -> len) and (text -> byte(self.at)) != ')'
+            -> while {
+                text -> byte(self.at) => first
+                first == ' ' -> if { self.at + 1 => self.at }
+                first == '[' -> if { self -> readText(text, output!) }
+                first != ' ' and first != '[' -> if { self -> readOctet(text, output!) }
+            }
+        output!
+    }
+
+    readText: mut self, text: Text, output: mut [UInt8; ~] -> Unit {
+        self.at + 1 => self.at
+        (text -> byte(self.at)) != ']' -> while {
+            text -> byte(self.at) => letter
+            output -> push(letter)
+            self.at + 1 => self.at
+        }
+        self.at + 1 => self.at
+    }
+
+    # The octet at the current position, or 0 after the last one.
+    next: self, text: Text -> Int {
+        self.at < (text -> len) -> if { Int(text -> byte(self.at)) } else { 0 }
+    }
+
+    readOctet: mut self, text: Text, output: mut [UInt8; ~] -> Unit {
+        nibble(text -> byte(self.at)) * 16 + nibble(text -> byte(self.at + 1)) => octet
+        self.at + 2 => self.at
+        [UInt8; ~] => part!
+        (self -> next(text)) == '(' -> if {
+            self.at + 1 => self.at
+            self -> read(text) => content
+            self.at + 1 => self.at
+            appendElement(part!, octet, content)
+        } else { part! -> push(octet) }
+        1 => count!
+        (self -> next(text)) == '*' -> if {
+            0 => count!
+            self.at + 1 => self.at
+            (self -> next(text)) >= '0' and (self -> next(text)) <= '9'
+                -> while {
+                    count! * 10 + (self -> next(text)) - 48 => count!
+                    self.at + 1 => self.at
+                }
+        }
+        count! > 0 -> while {
+            append(output, part!)
+            count! - 1 => count!
+        }
+    }
+}
+
+appendElement output: mut [UInt8; ~], tag: UInt8, content: [UInt8] -> Unit {
+    content -> len => size
+    output -> push(tag)
+    size >= 256 -> if {
+        output -> push(130)
+        output -> push(UInt8(size / 256))
+    }
+    size >= 128 and size < 256 -> if { output -> push(129) }
+    output -> push(UInt8(size % 256))
+    0 => index!
+    index! < size -> while {
+        output -> push(content[index!])
+        index! + 1 => index!
+    }
+}
+
+der text: Text -> [UInt8; ~] {
+    Notation { at: 0 } => notation!
+    notation! -> read(text)
+}
+
+edAlgorithm: -> Text => "30(06(2b6570))"
+edKey: -> Text => "30(30(06(2b6570)) 03(00 00*32))"
+name: -> Text => "30(31(30(06(550403) 0c([Name]))))"
+validity: -> Text => "30(17([260101000000Z]) 17([360101000000Z]))"
+
+# A certificate with these fields. Decoding does not check the signature, which is
+# one zero octet here.
+certificate version: Text, serial: Text, algorithm: Text, subject: Text, dates: Text, key: Text, rest: Text -> [UInt8; ~] {
+    der("30(30($version $serial $algorithm $subject $dates $subject $key $rest) $algorithm 03(00 00))")
+}
+
+show label: Text, certificate: [UInt8] -> Unit uses Console {
+    x509.decode(certificate) -> when {
+        Ok(decoded) { "$label: ok" -> println }
+        Err(error) { "$label: $(errorName(error))" -> println }
+    }
+}
+
+showKey label: Text, key: Text -> Unit uses Console {
+    show(label, certificate("a0(02(02))", "02(01)", edAlgorithm(), name(), validity(), key, ""))
+}
+
+showAlgorithm label: Text, algorithm: Text -> Unit uses Console {
+    show(label, certificate("a0(02(02))", "02(01)", algorithm, name(), validity(), edKey(), ""))
+}
+
+showName label: Text, subject: Text -> Unit uses Console {
+    show(label, certificate("a0(02(02))", "02(01)", edAlgorithm(), subject, validity(), edKey(), ""))
+}
+
+showSerial label: Text, serial: Text -> Unit uses Console {
+    show(label, certificate("a0(02(02))", serial, edAlgorithm(), name(), validity(), edKey(), ""))
+}
+
+showRest label: Text, rest: Text -> Unit uses Console {
+    show(label, certificate("a0(02(02))", "02(01)", edAlgorithm(), name(), validity(), edKey(), rest))
+}
+
+showExtension label: Text, extension: Text -> Unit uses Console {
+    showRest(label, "a3(30(30($extension)))")
+}
+
+fields: -> Unit uses Console {
+    show("version 1", certificate("", "02(01)", edAlgorithm(), name(), validity(), edKey(), ""))
+    show("version 2", certificate("a0(02(01))", "02(01)", edAlgorithm(), name(), validity(), edKey(), ""))
+    show("version 1 with extensions", certificate("", "02(01)", edAlgorithm(), name(), validity(), edKey(), "a3(30(30(06(2a03) 04())))"))
+    showSerial("negative serial", "02(80)")
+    showSerial("serial of 21 octets", "02(01 00*20)")
+    showSerial("empty serial", "02()")
+    showSerial("serial with a leading zero", "02(00 01)")
+    showRest("unique identifiers", "81(00 01) 82(04 f0)")
+    showRest("unique identifiers in the wrong order", "82(00 01) 81(00 01)")
+    showRest("unique identifier with set unused bits", "81(04 f1)")
+    show("different algorithms", der("30(30(a0(02(02)) 02(01) $(edAlgorithm()) $(name()) $(validity()) $(name()) $(edKey())) 30(06(2b6571)) 03(00 00))"))
+    show("empty signature", der("30(30(a0(02(02)) 02(01) $(edAlgorithm()) $(name()) $(validity()) $(name()) $(edKey())) $(edAlgorithm()) 03(00))"))
+    showName("empty name", "30()")
+    showName("empty part of a name", "30(31())")
+    showName("attribute without a value", "30(31(30(06(550403))))")
+    showName("two attributes in order", "30(31(30(06(550403) 0c([a])) 30(06(550403) 0c([b]))))")
+    showName("two attributes out of order", "30(31(30(06(550403) 0c([b])) 30(06(550403) 0c([a]))))")
+    showName("text of two to four octets", "30(31(30(06(550403) 0c(c3a9 ec8980 f09f9880))))")
+    showName("overlong text", "30(31(30(06(550403) 0c(c0af))))")
+    showName("text that ends early", "30(31(30(06(550403) 0c([a] ec89))))")
+    showName("surrogate in text", "30(31(30(06(550403) 0c(eda080))))")
+}
+
+keys: -> Unit uses Console {
+    showKey("P-256", "30(30(06(2a8648ce3d0201) 06(2a8648ce3d030107)) 03(00 04 6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296 4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5))")
+    showKey("P-256 off the curve", "30(30(06(2a8648ce3d0201) 06(2a8648ce3d030107)) 03(00 04 01*64))")
+    showKey("P-256 compressed", "30(30(06(2a8648ce3d0201) 06(2a8648ce3d030107)) 03(00 02 01*32))")
+    showKey("P-384", "30(30(06(2a8648ce3d0201) 06(2b81040022)) 03(00 04 01*96))")
+    showKey("P-521", "30(30(06(2a8648ce3d0201) 06(2b81040023)) 03(00 04 01*132))")
+    showKey("implicit curve", "30(30(06(2a8648ce3d0201) 05()) 03(00 04 01*64))")
+    showKey("no curve", "30(30(06(2a8648ce3d0201)) 03(00 04 01*64))")
+    showKey("DSA", "30(30(06(2a8648ce380401) 30(02(0b) 02(05) 02(03))) 03(00 02(07)))")
+    showKey("Ed448", "30(30(06(2b6571)) 03(00 01*57))")
+    showKey("Ed25519 of 31 octets", "30(30(06(2b6570)) 03(00 01*31))")
+    showKey("RSA 2048", "30(30(06(2a864886f70d010101) 05()) 03(00 30(02(00 c1*256) 02(010001))))")
+    showKey("RSA 1024", "30(30(06(2a864886f70d010101) 05()) 03(00 30(02(00 c1*128) 02(010001))))")
+    showKey("RSA 8192", "30(30(06(2a864886f70d010101) 05()) 03(00 30(02(00 c1*1024) 02(010001))))")
+    showKey("RSA with an even exponent", "30(30(06(2a864886f70d010101) 05()) 03(00 30(02(00 c1*256) 02(04))))")
+    showKey("RSA with a negative modulus", "30(30(06(2a864886f70d010101) 05()) 03(00 30(02(c1*256) 02(03))))")
+}
+
+algorithms: -> Unit uses Console {
+    showAlgorithm("SHA-256 with RSA", "30(06(2a864886f70d01010b) 05())")
+    showAlgorithm("SHA-1 with RSA", "30(06(2a864886f70d010105) 05())")
+    showAlgorithm("MD5 with RSA", "30(06(2a864886f70d010104) 05())")
+    showAlgorithm("SHA-1 with ECDSA", "30(06(2a8648ce3d0401))")
+    showAlgorithm("SHA-256 with ECDSA", "30(06(2a8648ce3d040302))")
+    showAlgorithm("SHA-256 with ECDSA and NULL", "30(06(2a8648ce3d040302) 05())")
+    showAlgorithm("SHA-256 with ECDSA and a number", "30(06(2a8648ce3d040302) 02(01))")
+    showAlgorithm("SHA-512 with ECDSA", "30(06(2a8648ce3d040304))")
+    showAlgorithm("PSS without parameters", "30(06(2a864886f70d01010a))")
+    showAlgorithm("PSS with SHA-1", "30(06(2a864886f70d01010a) 30())")
+    showAlgorithm("PSS with parameters out of order", "30(06(2a864886f70d01010a) 30(a2(02(20)) a0(30(06(608648016503040201)))))")
+    showAlgorithm("unknown algorithm", "30(06(2a03) 30(02(01)))")
+    showAlgorithm("algorithm with two parameters", "30(06(2a03) 05() 05())")
+}
+
+extensions: -> Unit uses Console {
+    showExtension("unknown extension", "06(2a03) 04(ff)")
+    showExtension("unknown critical extension", "06(2a03) 01(ff) 04(ff)")
+    showExtension("criticality written as FALSE", "06(2a03) 01(00) 04()")
+    showExtension("criticality of 1", "06(2a03) 01(01) 04()")
+    showRest("extension twice", "a3(30(30(06(2a03) 04()) 30(06(2a03) 04())))")
+    showRest("no extensions", "a3(30())")
+    showExtension("path length without a CA", "06(551d13) 04(30(02(00)))")
+    showExtension("path length of six octets", "06(551d13) 04(30(01(ff) 02(010000000000)))")
+    showExtension("negative path length", "06(551d13) 04(30(01(ff) 02(ff)))")
+    showExtension("key usage without bits", "06(551d0f) 04(03(00))")
+    showExtension("key usage with set unused bits", "06(551d0f) 04(03(07 81))")
+    showExtension("no key purposes", "06(551d25) 04(30())")
+    showExtension("no alternative names", "06(551d11) 04(30())")
+    showExtension("host name above 127", "06(551d11) 04(30(82(c3a9)))")
+    showExtension("unknown form of name", "06(551d11) 04(30(89([a])))")
+    showExtension("name constraints", "06(551d1e) 01(ff) 04(30(a0(30(82([peer.test]))) a1(30(87(0a000000 ff000000)))))")
+    showExtension("name constraints with a distance", "06(551d1e) 01(ff) 04(30(a0(30(82([peer.test]) 80(01)))))")
+    showExtension("name constraints with five octets", "06(551d1e) 01(ff) 04(30(a0(30(87(0a000000ff)))))")
+    showExtension("name constraints out of order", "06(551d1e) 01(ff) 04(30(a1(30(82([a]))) a0(30(82([b])))))")
+    showExtension("name constraints with an empty list", "06(551d1e) 01(ff) 04(30(a0()))")
+}
+
+# Whether the last second of a validity that ends at this time, and the first of
+# one that begins there, is `expected` since 1970.
+showTime time: Text, expected: Long -> Unit uses Console {
+    false => ends!
+    false => begins!
+    timed("18([00010101000000Z])", time) -> x509.decode -> when {
+        Ok(ending) { ending -> isValidAt(expected) and not (ending -> isValidAt(expected + 1)) => ends! }
+        Err(error) { "$time: $(errorName(error))" -> println }
+    }
+    timed(time, "18([99991231235959Z])") -> x509.decode -> when {
+        Ok(beginning) { beginning -> isValidAt(expected) and not (beginning -> isValidAt(expected - 1)) => begins! }
+        Err(error) { "$time: $(errorName(error))" -> println }
+    }
+    ends! and begins! -> if { "$time = $expected" -> println } else { "$time is not $expected" -> println }
+}
+
+timed notBefore: Text, notAfter: Text -> [UInt8; ~] {
+    certificate("a0(02(02))", "02(01)", edAlgorithm(), name(), "30($notBefore $notAfter)", edKey(), "")
+}
+
+showInvalidTime time: Text -> Unit uses Console {
+    "accepted" => result!
+    timed("18([00010101000000Z])", time) -> x509.decode -> when {
+        Ok(ending) {}
+        Err(error) { errorName(error) => result! }
+    }
+    "$time: $(result!)" -> println
+}
+
+# The numbers are those of Python's datetime.
+times: -> Unit uses Console {
+    showTime("17([500101000000Z])", -631_152_000)
+    showTime("17([691231235959Z])", -1)
+    showTime("17([700101000000Z])", 0)
+    showTime("17([991231235959Z])", 946_684_799)
+    showTime("17([000229120000Z])", 951_825_600)
+    showTime("17([380119031407Z])", 2_147_483_647)
+    showTime("17([380119031408Z])", 2_147_483_648)
+    showTime("17([460101000000Z])", 2_398_377_600)
+    showTime("17([491231235959Z])", 2_524_607_999)
+    showTime("18([00010101000000Z])", -62_135_596_800)
+    showTime("18([20000229000000Z])", 951_782_400)
+    showTime("18([20380119031407Z])", 2_147_483_647)
+    showTime("18([20380119031408Z])", 2_147_483_648)
+    showTime("18([20460101000000Z])", 2_398_377_600)
+    showTime("18([20500101000000Z])", 2_524_608_000)
+    showTime("18([21000228235959Z])", 4_107_542_399)
+    showTime("18([21000301000000Z])", 4_107_542_400)
+    showTime("18([21060207062816Z])", 4_294_967_296)
+    showTime("18([24000229235959Z])", 13_574_649_599)
+    showTime("18([99991231235959Z])", 253_402_300_799)
+    timed("18([21600101000000Z])", "18([21700101000000Z])") -> x509.decode -> when {
+        Ok(future) {
+            [Long(1_800_000_000), 5_995_814_399, 5_995_814_400, 6_153_667_200, 6_311_433_600, 6_311_433_601, 1_700_847_104] => seconds
+            0 => index!
+            index! < (seconds -> len) -> while {
+                future -> isValidAt(seconds[index!]) => valid
+                "2160 to 2170 at $(seconds[index!]): $valid" -> println
+                index! + 1 => index!
+            }
+        }
+        Err(error) { "2160 to 2170: $(errorName(error))" -> println }
+    }
+    showInvalidTime("17([230229000000Z])")
+    showInvalidTime("17([240431000000Z])")
+    showInvalidTime("17([241301000000Z])")
+    showInvalidTime("17([240001000000Z])")
+    showInvalidTime("17([240100000000Z])")
+    showInvalidTime("17([240101240000Z])")
+    showInvalidTime("17([240101006000Z])")
+    showInvalidTime("17([240101000060Z])")
+    showInvalidTime("17([2401010000Z])")
+    showInvalidTime("17([240101000000])")
+    showInvalidTime("17([240101000000+0000])")
+    showInvalidTime("17([20240101000000Z])")
+    showInvalidTime("18([21000229000000Z])")
+    showInvalidTime("18([20240101000000.5Z])")
+    showInvalidTime("18([20240101000000])")
+    showInvalidTime("18([20240101000000+0000])")
+    showInvalidTime("18([240101000000Z])")
+    showInvalidTime("18([2024010100000AZ])")
+}
+
+hosts: -> Unit uses Console {
+    "82([peer.test]) 82([*.wild.test]) 82([a_b.peer.test]) 82([*.test]) 82([*]) 82([x*.part.test]) 82([rooted.test.]) 82([a..test])" => names
+    "82([127.0.0.9]) 82([2001:db8::9]) 82([999.0.0.1]) 86([uri.test]) 87(7f000001) 87(20010db8 00*11 01) 87(00*10 ffff 0a000001) 87(01020304ff)" => addresses
+    certificate("a0(02(02))", "02(01)", edAlgorithm(), name(), validity(), edKey(), "a3(30(30(06(551d11) 04(30($names $addresses)))))") => bytes
+    x509.decode(bytes) -> when {
+        Ok(server) {
+            [
+            "peer.test", "PEER.Test", "peer.test.", "peer.test..", ".peer.test", "", ".", "a_b.peer.test", "a-b.peer.test",
+            "a.wild.test", "A.WILD.TEST.", "a_b.wild.test", "a.b.wild.test", "wild.test", ".wild.test", "*.wild.test",
+            "other.test", "test", "*", "xy.part.test", "rooted.test", "rooted.test.", "a..test", "uri.test",
+            "peer.test:443", "peer.test/", "bücher.wild.test",
+            "127.0.0.1", "127.0.0.1.", "127.0.0.01", "127.1", "2130706433", "127.0.0.9", "999.0.0.1", "1.2.3.4",
+            "2001:db8::1", "2001:DB8::1", "2001:0db8:0000:0000:0000:0000:0000:0001", "2001:db8:0:0:0:0:0:1", "2001:db8::0.0.0.1",
+            "2001:db8::2", "2001:db8::9", "2001:db8:::1", "2001:db8::1::", "2001:db8:0:0:0:0:0:0:1", "2001:db8::00001", "2001:db8::1%1",
+            "[2001:db8::1]", "::ffff:10.0.0.1", "::FFFF:a00:1", "0:0:0:0:0:ffff:10.0.0.1", "10.0.0.1", "::ffff:10.0.0.256"] => hosts
+            0 => index!
+            index! < (hosts -> len) -> while {
+                server -> matchesHost(hosts[index!]) => matched
+                "host '$(hosts[index!])': $matched" -> println
+                index! + 1 => index!
+            }
+        }
+        Err(error) { "hosts: $(errorName(error))" -> println }
+    }
+}
+
+has text: Text, mark: Text -> Bool {
+    UIntSize(0) => start!
+    start! + (mark -> len) <= (text -> len) -> while {
+        (text -> slice(start!, mark -> len)) == mark -> if { true -> return }
+        start! + 1 => start!
+    }
+    false
+}
+
+append output: mut [UInt8; ~], bytes: [UInt8] -> Unit {
+    0 => index!
+    index! < (bytes -> len) -> while {
+        output -> push(bytes[index!])
+        index! + 1 => index!
+    }
+}
+
+commonName letter: UInt8 -> [UInt8; ~] {
+    der("300c310a300806035504030c01") => bytes!
+    bytes! -> push(letter)
+    bytes!
+}
+
+seed letter: UInt8 -> [UInt8; ~] {
+    [UInt8; ~] => bytes!
+    (bytes! -> len) < 32 -> while { bytes! -> push(letter) }
+    bytes!
+}
+
+# The key `a` belongs to the server and never verifies a signature, so the encoding
+# of the base point stands for it.
+keyInfo letter: UInt8, marks: Text -> [UInt8; ~] {
+    has(marks, "-p384") -> if { der("30(30(06(2a8648ce3d0201) 06(2b81040022)) 03(00 04 01*96))") -> return }
+    letter == 'a' -> if { der("30(30(06(2b6570)) 03(00 58 66*31))") -> return }
+    der("302a300506032b6570032100") => bytes!
+    seed(letter) -> ed25519.publicKey -> when {
+        Ok(key) { append(bytes!, key) }
+        Err(error) {}
+    }
+    bytes!
+}
+
+signatureAlgorithm marks: Text -> Text {
+    when {
+        has(marks, "-sha1") { "30(06(2a864886f70d010105) 05())" }
+        has(marks, "-md5") { "30(06(2a864886f70d010104) 05())" }
+        has(marks, "-sha512") { "30(06(2a8648ce3d040304))" }
+        else { edAlgorithm() }
+    }
+}
+
+dates marks: Text -> Text {
+    when {
+        has(marks, "-old") { "30(17([200101000000Z]) 17([250101000000Z]))" }
+        has(marks, "-new") { "30(17([300101000000Z]) 17([360101000000Z]))" }
+        else { validity() }
+    }
+}
+
+# The extensions of a server certificate or of an authority.
+purpose server: Bool, marks: Text -> [UInt8; ~] {
+    server -> if {
+        has(marks, "-long") -> if { "30(06(551d11) 04(30(82([peer.test]) 82(78*40000))))" } else { "30(06(551d11) 04(30(82([peer.test]))))" }
+    } else {
+        when {
+            has(marks, "-noca") { "30(06(551d13) 01(ff) 04(30()))" }
+            has(marks, "-len0") { "30(06(551d13) 01(ff) 04(30(01(ff) 02(00))))" }
+            else { "30(06(551d13) 01(ff) 04(30(01(ff))))" }
+        }
+    } => role
+    server -> if { not has(marks, "-usage") } else { has(marks, "-usage") } => signsMessages
+    signsMessages -> if { "07 80" } else { "01 06" } => usage
+    has(marks, "-client") -> if { "30(06(551d25) 04(30(06(2b06010505070302))))" } else {
+        server -> if { "30(06(551d25) 04(30(06(2b06010505070301))))" } else { "" }
+    } => purposes
+    when {
+        has(marks, "-permits") { "30(06(551d1e) 01(ff) 04(30(a0(30(82([test]))))))" }
+        has(marks, "-other") { "30(06(551d1e) 01(ff) 04(30(a0(30(82([other.test]))))))" }
+        has(marks, "-excludes") { "30(06(551d1e) 01(ff) 04(30(a1(30(82([peer.test]))))))" }
+        has(marks, "-uris") { "30(06(551d1e) 01(ff) 04(30(a0(30(86([.test]))))))" }
+        has(marks, "-star") { "30(06(551d1e) 01(ff) 04(30(a1(30(82([*.test]))))))" }
+        has(marks, "-distance") { "30(06(551d1e) 01(ff) 04(30(a0(30(82([test]) 81(01))))))" }
+        not server and has(marks, "-long") { "30(06(551d1e) 01(ff) 04(30(a1(30(a4(30(31(30(06(550403) 0c(78*40000))))))))))" }
+        has(marks, "-critical") { "30(06(2a03) 01(ff) 04())" }
+        else { "" }
+    } => limits
+    der("a3(30($role 30(06(551d0f) 01(ff) 04(03($usage))) $purposes $limits))")
+}
+
+# A certificate for the name `subject` with its key, signed by the name `issuer` with
+# another one. With the mark `-unsigned` the signature is one zero octet, for a
+# certificate whose signature nothing checks.
+certify subject: [UInt8], key: UInt8, issuer: [UInt8], signer: UInt8, marks: Text, extensions: [UInt8] -> [UInt8; ~] {
+    signatureAlgorithm(marks) => algorithm
+    der("a0(02(02)) 02(01) $algorithm") => fields!
+    append(fields!, issuer)
+    append(fields!, der(dates(marks)))
+    append(fields!, subject)
+    append(fields!, keyInfo(key, marks))
+    append(fields!, extensions)
+    [UInt8; ~] => content!
+    appendElement(content!, 48, fields!)
+    [UInt8(0),; ~] => signature!
+    has(marks, "-bad") => broken
+    broken or not has(marks, "-unsigned") -> if {
+        seed(signer) -> ed25519.sign(content!) -> when {
+            Ok(value) { append(signature!, value) }
+            Err(error) {}
+        }
+    } else { signature! -> push(0) }
+    broken -> if { signature![9] / 2 => signature![9] }
+    append(content!, der(algorithm))
+    appendElement(content!, 3, signature!)
+    [UInt8; ~] => output!
+    appendElement(output!, 48, content!)
+    output!
+}
+
+# The same for names of one letter. The name L belongs to the server and every other
+# name to an authority.
+issue subject: UInt8, key: UInt8, issuer: UInt8, signer: UInt8, marks: Text -> [UInt8; ~] {
+    commonName(subject) => name
+    commonName(issuer) => issuerName
+    purpose(subject == 'L', marks) => extensions
+    certify(name, key, issuerName, signer, marks, extensions)
+}
+
+# Certificates separated by spaces. Each is its name and key, the name and key of
+# its issuer, and marks for the parts that differ from an ordinary certificate:
+# `LaAb AbRr-old` is the server's certificate and an authority that has expired. All
+# of them also have the marks of the list.
+struct List {
+    text: Text
+    marks: Text
+    at: UIntSize
+}
+
+impl List {
+    next: mut self -> Option<x509.Certificate> uses Console {
+        self.at < (self.text -> len) -> unless { Option<x509.Certificate>.None -> return }
+        self.at => start
+        self.at < (self.text -> len) and (self.text -> byte(self.at)) != ' '
+            -> while { self.at + 1 => self.at }
+        self.text -> slice(start, self.at - start) => word
+        self.at + 1 => self.at
+        issue(word -> byte(0), word -> byte(1), word -> byte(2), word -> byte(3), "$word$(self.marks)") => bytes
+        x509.decode(bytes) -> when {
+            Ok(certificate) { Option<x509.Certificate>.Some(certificate) }
+            Err(error) {
+                "$word: $(errorName(error))" -> println
+                Option<x509.Certificate>.None
+            }
+        }
+    }
+}
+
+# The verdict on a server that sends `sent`, after `others` versions of authority A
+# with other keys, to a client that trusts `trusted`. Nothing checks the signature of
+# an anchor or of an issuer that did not sign the server's certificate.
+showPath label: Text, others: Int, sent: Text, trusted: Text -> Unit uses Console {
+    x509.trustStore() => store!
+    List { text: trusted, marks: "-unsigned", at: 0 } => anchors!
+    true => reading!
+    reading! -> while {
+        anchors! -> next -> when {
+            Some(anchor) { store! -> add(anchor) }
+            None { false => reading! }
+        }
+    }
+    [x509.Certificate; ~] => intermediates!
+    0 => index!
+    index! < others -> while {
+        issue('A', UInt8(128 + index!), 'R', 'r', "-unsigned") => bytes
+        x509.decode(bytes) -> when {
+            Ok(certificate) { intermediates! -> push(certificate) }
+            Err(error) {}
+        }
+        index! + 1 => index!
+    }
+    List { text: sent, marks: "", at: 0 } => list!
+    list! -> next -> when {
+        Some(leaf) {
+            true => reading!
+            reading! -> while {
+                list! -> next -> when {
+                    Some(certificate) { intermediates! -> push(certificate) }
+                    None { false => reading! }
+                }
+            }
+            store! -> verify(leaf, intermediates!, "peer.test", 1_800_000_000) -> when {
+                Ok { "$label: ok" -> println }
+                Err(error) { "$label: $(errorName(error))" -> println }
+            }
+        }
+        None {}
+    }
+}
+
+path label: Text, sent: Text, trusted: Text -> Unit uses Console {
+    showPath(label, 0, sent, trusted)
+}
+
+anchors: -> Unit uses Console {
+    path("one intermediate", "LaAb AbRr", "RrRr")
+    path("no intermediate", "LaRr", "RrRr")
+    path("missing intermediate", "LaAb BcRr", "RrRr")
+    path("no anchors", "LaAb AbRr", "")
+    path("root signed with SHA-1", "LaAb AbRr", "RrRr-sha1")
+    path("root signed with MD5", "LaAb AbRr", "RrRr-md5")
+    path("root with a broken signature", "LaAb AbRr", "RrRr-bad")
+    path("root with an unknown critical extension", "LaAb AbRr", "RrRr-critical")
+    path("root without a CA flag", "LaAb AbRr", "RrRr-noca")
+    path("root with a P-384 key", "LaAb AbRr", "RrRr-p384")
+    path("expired root", "LaAb AbRr", "RrRr-old")
+    path("root that is not valid yet", "LaAb AbRr", "RrRr-new")
+    path("expired root that an unknown one signed again", "LaAb AbRr RrSs", "RrRr-old")
+    path("root that is not valid yet and that an unknown one signed", "LaAb AbRr RrSs", "RrRr-new")
+    path("expired and renewed root", "LaAb AbRr", "RrRr-old RrRr")
+    path("two roots with one name", "LaAb AbRr", "RsRs RrRr")
+    path("another root with that name", "LaAb AbRr", "RsRs")
+    path("a P-384 and another root with one name", "LaAb AbRr", "RsRs-p384 RrRr")
+    path("trusted intermediate", "LaAb AbRr", "AbRr")
+    path("trusted server certificate", "LaAb-unsigned", "LaAb")
+    path("self-signed server certificate that is the anchor", "LaLa-unsigned", "LaLa")
+    path("self-signed server certificate", "LaLa", "RrRr")
+}
+
+unneeded: -> Unit uses Console {
+    path("unneeded P-384 key", "LaAb BcBc-p384 AbRr", "RrRr")
+    path("unneeded SHA-1 signature", "LaAb BcBc-sha1 AbRr", "RrRr")
+    path("unneeded critical extension", "LaAb BcBc-critical AbRr", "RrRr")
+    path("unneeded name constraints", "LaAb BcBc-other AbRr", "RrRr")
+    path("P-384 root above a trusted intermediate", "LaAb AbRr-sha512 RrRr-p384", "AbRr-sha512")
+    path("needed P-384 key", "LaAb AbRr-p384", "RrRr")
+    path("P-384 key of the server", "LaAb-p384 AbRr", "RrRr")
+    path("needed SHA-1 signature", "LaAb AbRr-sha1", "RrRr")
+    path("needed MD5 signature", "LaAb-md5 AbRr", "RrRr")
+    path("needed SHA-512 with ECDSA", "LaAb AbRr-sha512", "RrRr")
+    path("broken signature of the server", "LaAb-bad AbRr", "RrRr")
+    path("broken signature of the intermediate", "LaAb AbRr-bad", "RrRr")
+    path("intermediate signed with SHA-1 and again", "LaAb AbRr-sha1 AbRr", "RrRr")
+}
+
+alternatives: -> Unit uses Console {
+    path("cross-signed, trusted issuer first", "LaAb AbRr AbSs", "RrRr")
+    path("cross-signed, trusted issuer second", "LaAb AbSs AbRr", "RrRr")
+    path("cross-signed, no trusted issuer", "LaAb AbSs AbTt", "RrRr")
+    path("cross-signed on two levels", "LaAb AbCx AbBc BcTt BcRr", "RrRr")
+    path("root signed by an older one", "LaAb AbRr RrSs", "SsSs")
+    path("two authorities that sign each other", "LaAb AbBc BcAb", "RrRr")
+    path("two authorities that sign each other and a way out", "LaAb AbBc BcAb BcRr", "RrRr")
+    path("expired and renewed intermediate", "LaAb AbRr-old AbRr", "RrRr")
+    path("intermediates with one name and two keys", "LaAb AcRr AbRr", "RrRr")
+    path("wrong order", "LaAb CdRr AbBc BcCd", "RrRr")
+    path("every entry twice", "LaAb LaAb AbBc AbBc BcRr BcRr", "RrRr")
+    path("8 entries", "LaAb AbBc BcCd CdDe DeEf EfFg FgRr", "RrRr")
+    path("9 entries", "LaAb AbBc BcCd CdDe DeEf EfFg FgGh GhHi HiRr", "RrRr")
+    path("10 entries", "LaAb AbBc BcCd CdDe DeEf EfFg FgGh GhHi HiIj IjRr", "RrRr")
+    path("expired root and 10 entries", "LaAb AbRr AbBc BcCd CdDe DeEf EfFg FgGh GhHi HiIj", "RrRr-old")
+    showPath("30 other issuers", 30, "LaAb AbRr", "RrRr")
+    showPath("31 other issuers", 31, "LaAb AbRr", "RrRr")
+}
+
+limits: -> Unit uses Console {
+    path("path length 0 above the server", "LaAb AbRr-len0", "RrRr")
+    path("path length 0 above an intermediate", "LaAb AbBc BcRr-len0", "RrRr")
+    path("path length 0 above a self-issued intermediate", "LaAb AbAc AcRr-len0", "RrRr")
+    path("intermediate without a CA flag", "LaAb AbRr-noca", "RrRr")
+    path("server as an issuer", "LaLb LbRr", "RrRr")
+    path("intermediate that may not sign certificates", "LaAb AbRr-usage", "RrRr")
+    path("intermediate for clients", "LaAb AbRr-client", "RrRr")
+    path("server that may not sign messages", "LaAb-usage AbRr", "RrRr")
+    path("server certificate for clients", "LaAb-client AbRr", "RrRr")
+    path("expired server certificate", "LaAb-old AbRr", "RrRr")
+    path("server certificate that is not valid yet", "LaAb-new AbRr", "RrRr")
+    path("expired intermediate", "LaAb AbRr-old", "RrRr")
+    path("intermediate that is not valid yet", "LaAb AbRr-new", "RrRr")
+    path("critical extension of the server", "LaAb-critical AbRr", "RrRr")
+    path("critical extension of the intermediate", "LaAb AbRr-critical", "RrRr")
+    path("permitted name", "LaAb AbRr-permits", "RrRr")
+    path("name that is not permitted", "LaAb AbRr-other", "RrRr")
+    path("excluded name", "LaAb AbRr-excludes", "RrRr")
+    path("excluded name and a root that an unknown one signed", "LaAb AbRr-excludes RrSs", "RrRr")
+    path("name that the root does not permit", "LaAb AbRr", "RrRr-other")
+    path("constraint for another form of name", "LaAb AbRr-uris", "RrRr")
+    path("constraint with a distance", "LaAb AbRr-distance", "RrRr")
+    path("constraint that is no DNS name", "LaAb AbRr-star", "RrRr")
+    path("long constraint", "LaAb AbRr-long", "RrRr")
+    path("long constraint and long name", "LaAb-long AbRr-long", "RrRr")
+}
+
+# A server certificate with this subject and these names besides its host.
+server subject: Text, names: Text, issuer: [UInt8], signer: UInt8 -> [UInt8; ~] {
+    der("30($subject)") => name
+    der("a3(30(30(06(551d11) 04(30(82([peer.test]) $names)))))") => host
+    certify(name, 'a', issuer, signer, "", host)
+}
+
+# The verdict on a server below authority A with these name constraints, directly or
+# through `middle` if it is not empty. Authority A is an anchor, which needs no
+# signature.
+constrained constraints: Text, middle: [UInt8], sent: [UInt8] -> Text {
+    der("a3(30(30(06(551d13) 01(ff) 04(30(01(ff)))) 30(06(551d1e) 01(ff) 04(30($constraints)))))") => limits
+    commonName('A') => authority
+    x509.trustStore() => store!
+    certify(authority, 'b', authority, 'b', "-unsigned", limits) -> x509.decode -> when {
+        Ok(anchor) { store! -> add(anchor) }
+        Err(error) { "invalid authority" -> return }
+    }
+    [x509.Certificate; ~] => intermediates!
+    (middle -> len) > 0 -> if {
+        x509.decode(middle) -> when {
+            Ok(intermediate) { intermediates! -> push(intermediate) }
+            Err(error) { "invalid middle authority" -> return }
+        }
+    }
+    x509.decode(sent) -> when {
+        Ok(leaf) => store! -> verify(leaf, intermediates!, "peer.test", 1_800_000_000) -> when {
+            Ok { "ok" }
+            Err(error) { errorName(error) }
+        }
+        Err(error) { "invalid server" }
+    }
+}
+
+# The verdicts on a server of authority A when `base` is its only permitted name, and
+# when it is an excluded one.
+showBoth label: Text, base: Text, subject: Text, names: Text -> Unit uses Console {
+    commonName('A') => authority
+    server(subject, names, authority, 'b') => sent
+    [UInt8; ~] => none
+    constrained("a0(30($base))", none, sent) => permitted
+    constrained("a1(30($base))", none, sent) => excluded
+    "$label: permitted $permitted, excluded $excluded" -> println
+}
+
+# The subject under a constraint for directory names.
+showDirectory label: Text, base: Text, subject: Text -> Unit uses Console {
+    showBoth(label, "a4(30($base))", subject, "")
+}
+
+# A mail address (tag 81) or a URI (tag 86) among the alternative names under a
+# constraint for that form.
+showText tag: Text, base: Text, text: Text -> Unit uses Console {
+    showBoth("'$text' under '$base'", "$tag([$base])", "", "$tag([$text])")
+}
+
+# The verdict on a server of an authority with the subject `middle`, which authority
+# A certified under these name constraints.
+throughAuthority constraints: Text, middle: Text -> Text {
+    commonName('A') => authority
+    der("30($middle)") => name
+    purpose(false, "") => ordinary
+    certify(name, 'c', authority, 'b', "", ordinary) => intermediate
+    server("31(30(06(550403) 0c([Name])))", "", name, 'c') => sent
+    constrained(constraints, intermediate, sent)
+}
+
+directories: -> Unit uses Console {
+    "31(30(06(55040a) 0c([Evil Corp])))" => corp
+    "31(30(06(550403) 0c([peer])))" => peer
+    showDirectory("the same directory name", corp, corp)
+    showDirectory("directory name below", corp, "$corp $peer")
+    showDirectory("directory name above", "$corp $peer", corp)
+    showDirectory("parts in another order", "$corp $peer", "$peer $corp")
+    showDirectory("another directory name", corp, "31(30(06(55040a) 0c([Good Corp])))")
+    showDirectory("another type of attribute", corp, "31(30(06(55040b) 0c([Evil Corp])))")
+    showDirectory("other case, string type and spaces", corp, "31(30(06(55040a) 13([  EVIL   corp ])))")
+    showDirectory("no space between the words", corp, "31(30(06(55040a) 0c([EvilCorp])))")
+    showDirectory("tab and line break as spaces", corp, "31(30(06(55040a) 0c([Evil] 09 [Corp] 0d0a)))")
+    showDirectory("vertical tab and form feed as spaces", corp, "31(30(06(55040a) 0c(0b [Evil ] 0c [Corp])))")
+    showDirectory("control characters in the words", corp, "31(30(06(55040a) 0c([Ev] 00 [il Co] 7f [rp] 1f)))")
+    showDirectory("control characters between spaces", corp, "31(30(06(55040a) 0c([Evil ] 01 [ Corp])))")
+    showDirectory("only spaces and no text", "31(30(06(55040a) 0c()))", "31(30(06(55040a) 0c([ ] 09)))")
+    showDirectory("two octets for each character", corp, "31(30(06(55040a) 1e(0045 0076 0069 006c)))")
+    "31(30(06(55040a) 0c([x])) 30(06(550403) 0c([evil])))" => pair
+    showDirectory("two attributes", pair, "$pair $peer")
+    showDirectory("two attributes sorted differently", pair, "31(30(06(550403) 0c([evil])) 30(06(55040a) 0c([x        ])))")
+    showDirectory("two attributes, one is another", pair, "31(30(06(550403) 0c([good])) 30(06(55040a) 0c([x        ])))")
+    showDirectory("one attribute of two", pair, "31(30(06(550403) 0c([evil])))")
+    showDirectory("one attribute more", pair, "31(30(06(550406) 0c([x])) 30(06(55040a) 0c([x])) 30(06(550403) 0c([evil])))")
+    "30(06(55040b) 0c([a])) 30(06(55040b) 0c([b])) 30(06(55040b) 0c([c])) 30(06(55040b) 0c([d]))" => four
+    "30(06(55040b) 0c([e])) 30(06(55040b) 0c([f])) 30(06(55040b) 0c([g])) 30(06(55040b) 0c([h]))" => fourMore
+    showDirectory("eight attributes", "31($four $fourMore)", "31($four $fourMore)")
+    showDirectory("nine attributes", "31($four $fourMore 30(06(55040b) 0c([i])))", "31($four $fourMore 30(06(55040b) 0c([i])))")
+}
+
+mails: -> Unit uses Console {
+    showText("81", "corp.test", "root@corp.test")
+    showText("81", "corp.test", "root@CORP.Test")
+    showText("81", "corp.test", "root@mail.corp.test")
+    showText("81", "corp.test", "root@xcorp.test")
+    showText("81", ".corp.test", "root@mail.corp.test")
+    showText("81", ".corp.test", "root@corp.test")
+    showText("81", "root@corp.test", "root@Corp.test")
+    showText("81", "root@corp.test", "Root@corp.test")
+    showText("81", "root@corp.test", "admin@corp.test")
+    showText("81", "", "root@corp.test")
+    showText("81", "@corp.test", "root@corp.test")
+    showText("81", "corp.test.", "root@corp.test")
+    showText("81", "corp.test", "corp.test")
+    showText("81", "corp.test", "root@evil.org@corp.test")
+    commonName('A') => authority
+    "31(30(06(2a864886f70d010901) 16([root@corp.test])))" => mail
+    server(mail, "", authority, 'b') => sent
+    [UInt8; ~] => none
+    constrained("a0(30(81([evil.org])))", none, sent) => direct
+    throughAuthority("a0(30(81([corp.test])))", mail) => allowed
+    throughAuthority("a0(30(81([evil.org])))", mail) => refused
+    "mail address in the subject: of a server $direct, of an authority $allowed and $refused" -> println
+    "31(30(06(2a864886f70d010901) 16([a@b])))" => short
+    "30(81([c]))*512" => hosts
+    throughAuthority("a1($hosts)", "$short*256") => few
+    throughAuthority("a1($hosts)", "$short*512") => many
+    "mail addresses of an authority under 512 constraints: 256 $few, 512 $many" -> println
+}
+
+uris: -> Unit uses Console {
+    showText("86", "corp.test", "https://corp.test/")
+    showText("86", "corp.test", "https://www.corp.test/")
+    showText("86", ".corp.test", "https://WWW.corp.test")
+    showText("86", ".corp.test", "https://corp.test")
+    showText("86", "corp.test", "https://me@corp.test:443?q")
+    showText("86", "corp.test", "https://corp.test:443@evil.org/")
+    showText("86", "corp.test", "https://evil.org/@corp.test")
+    showText("86", "corp.test", "https://evil.org?@corp.test")
+    showText("86", "corp.test", "https://evil.org#@corp.test")
+    showText("86", "corp.test", "https://10.0.0.1/")
+    showText("86", "corp.test", "https://::1/")
+    showText("86", "corp.test", "urn:corp.test")
+    showText("86", "corp.test", "//corp.test/")
+    showText("86", "corp.test", "://corp.test/")
+    showText("86", "corp.test", "a/b://corp.test/")
+    showText("86", "corp.test", "9p://corp.test/")
+    showText("86", "corp.test", "git+ssh://corp.test/")
+    showText("86", "corp.test", "https:")
+    showText("86", "", "https://corp.test/")
+    commonName('A') => authority
+    "a0(06(2a03) a0(05()))" => other
+    server("", "", authority, 'b') => ordinary
+    server("", other, authority, 'b') => named
+    [UInt8; ~] => none
+    constrained("a0(30($other))", none, ordinary) => absent
+    constrained("a0(30($other))", none, named) => present
+    "constraint for a form that is not compared: without such a name $absent, with one $present" -> println
+}
+
+main {
+    fields()
+    keys()
+    algorithms()
+    extensions()
+    times()
+    hosts()
+    anchors()
+    unneeded()
+    alternatives()
+    limits()
+    directories()
+    mails()
+    uris()
+}

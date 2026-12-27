@@ -1,0 +1,343 @@
+import std.crypto.x509 as x509
+
+# Certificates written from their parts: what decodes, which seconds a validity
+# covers and which hosts a name entry matches. Decoding does not check the
+# signature, so all of these carry an empty one.
+
+errorName error: x509.Error -> Text => error -> when {
+    Malformed { "Malformed" }
+    UnsupportedAlgorithm { "UnsupportedAlgorithm" }
+    UnsupportedExtension { "UnsupportedExtension" }
+    InvalidKey { "InvalidKey" }
+    NotYetValid { "NotYetValid" }
+    Expired { "Expired" }
+    UnknownIssuer { "UnknownIssuer" }
+    InvalidSignature { "InvalidSignature" }
+    NotAuthority { "NotAuthority" }
+    PathLength { "PathLength" }
+    KeyUsage { "KeyUsage" }
+    NameMismatch { "NameMismatch" }
+    ChainTooLong { "ChainTooLong" }
+}
+
+nibble code: UInt8 -> UInt8 {
+    code >= 'a' -> if { code - 87 } else { code - 48 }
+}
+
+# DER in a short notation: hexadecimal octets, `[abc]` for text, `00*32` for a
+# repeated octet, and `30(...)` for an element with its content.
+struct Notation {
+    at: UIntSize
+}
+
+impl Notation {
+    read: mut self, text: Text -> [UInt8; ~] {
+        [UInt8; ~] => output!
+        self.at < (text -> len) and (text -> byte(self.at)) != ')'
+            -> while {
+                text -> byte(self.at) => first
+                first == ' ' -> if { self.at + 1 => self.at }
+                first == '[' -> if { self -> readText(text, output!) }
+                first != ' ' and first != '[' -> if { self -> readOctet(text, output!) }
+            }
+        output!
+    }
+
+    readText: mut self, text: Text, output: mut [UInt8; ~] -> Unit {
+        self.at + 1 => self.at
+        (text -> byte(self.at)) != ']' -> while {
+            text -> byte(self.at) => letter
+            output -> push(letter)
+            self.at + 1 => self.at
+        }
+        self.at + 1 => self.at
+    }
+
+    readOctet: mut self, text: Text, output: mut [UInt8; ~] -> Unit {
+        nibble(text -> byte(self.at)) * 16 + nibble(text -> byte(self.at + 1)) => octet
+        self.at + 2 => self.at
+        0 => next!
+        self.at < (text -> len) -> if { Int(text -> byte(self.at)) => next! }
+        next! == Int('(') -> if {
+            self.at + 1 => self.at
+            self -> read(text) => content
+            self.at + 1 => self.at
+            appendElement(output, octet, content)
+            return
+        }
+        1 => count!
+        next! == Int('*') -> if {
+            0 => count!
+            self.at + 1 => self.at
+            self.at < (text -> len) and (text -> byte(self.at)) >= '0' and (text -> byte(self.at)) <= '9'
+                -> while {
+                    count! * 10 + Int(text -> byte(self.at)) - 48 => count!
+                    self.at + 1 => self.at
+                }
+        }
+        count! > 0 -> while {
+            output -> push(octet)
+            count! - 1 => count!
+        }
+    }
+}
+
+appendElement output: mut [UInt8; ~], tag: UInt8, content: [UInt8] -> Unit {
+    content -> len => size
+    output -> push(tag)
+    size >= 256 -> if {
+        output -> push(130)
+        output -> push(UInt8(size / 256))
+    }
+    size >= 128 and size < 256 -> if { output -> push(129) }
+    output -> push(UInt8(size % 256))
+    0 => index!
+    index! < size -> while {
+        output -> push(content[index!])
+        index! + 1 => index!
+    }
+}
+
+der text: Text -> [UInt8; ~] {
+    Notation { at: 0 } => notation!
+    notation! -> read(text)
+}
+
+ed25519: -> Text => "30(06(2b6570))"
+ed25519Key: -> Text => "30(30(06(2b6570)) 03(00 00*32))"
+name: -> Text => "30(31(30(06(550403) 0c([Name]))))"
+validity: -> Text => "30(17([260101000000Z]) 17([360101000000Z]))"
+
+# A certificate with these fields after the version, and the same algorithm twice.
+certificate version: Text, serial: Text, algorithm: Text, subject: Text, dates: Text, key: Text, rest: Text -> [UInt8; ~] {
+    der("30(30($version $serial $algorithm $subject $dates $subject $key $rest) $algorithm 03(00))")
+}
+
+show label: Text, certificate: [UInt8] -> Unit uses Console {
+    x509.decode(certificate) -> when {
+        Ok(decoded) { "$label: ok" -> println }
+        Err(error) { "$label: $(errorName(error))" -> println }
+    }
+}
+
+showKey label: Text, key: Text -> Unit uses Console {
+    show(label, certificate("a0(02(02))", "02(01)", ed25519(), name(), validity(), key, ""))
+}
+
+showAlgorithm label: Text, algorithm: Text -> Unit uses Console {
+    show(label, certificate("a0(02(02))", "02(01)", algorithm, name(), validity(), ed25519Key(), ""))
+}
+
+showName label: Text, subject: Text -> Unit uses Console {
+    show(label, certificate("a0(02(02))", "02(01)", ed25519(), subject, validity(), ed25519Key(), ""))
+}
+
+showSerial label: Text, serial: Text -> Unit uses Console {
+    show(label, certificate("a0(02(02))", serial, ed25519(), name(), validity(), ed25519Key(), ""))
+}
+
+showRest label: Text, rest: Text -> Unit uses Console {
+    show(label, certificate("a0(02(02))", "02(01)", ed25519(), name(), validity(), ed25519Key(), rest))
+}
+
+showExtension label: Text, extension: Text -> Unit uses Console {
+    showRest(label, "a3(30(30($extension)))")
+}
+
+fields: -> Unit uses Console {
+    show("version 1", certificate("", "02(01)", ed25519(), name(), validity(), ed25519Key(), ""))
+    show("version 2", certificate("a0(02(01))", "02(01)", ed25519(), name(), validity(), ed25519Key(), ""))
+    show("version 1 with extensions", certificate("", "02(01)", ed25519(), name(), validity(), ed25519Key(), "a3(30(30(06(2a03) 04())))"))
+    showSerial("negative serial", "02(80)")
+    showSerial("serial of 21 octets", "02(01 00*20)")
+    showSerial("empty serial", "02()")
+    showSerial("serial with a leading zero", "02(00 01)")
+    showRest("unique identifiers", "81(00 01) 82(04 f0)")
+    showRest("unique identifiers in the wrong order", "82(00 01) 81(00 01)")
+    showRest("unique identifier with set unused bits", "81(04 f1)")
+    show("different algorithms", der("30(30(a0(02(02)) 02(01) $(ed25519()) $(name()) $(validity()) $(name()) $(ed25519Key())) 30(06(2b6571)) 03(00))"))
+    showName("empty name", "30()")
+    showName("empty part of a name", "30(31())")
+    showName("attribute without a value", "30(31(30(06(550403))))")
+    showName("two attributes in order", "30(31(30(06(550403) 0c([a])) 30(06(550403) 0c([b]))))")
+    showName("two attributes out of order", "30(31(30(06(550403) 0c([b])) 30(06(550403) 0c([a]))))")
+    showName("text of two to four octets", "30(31(30(06(550403) 0c(c3a9 ec8980 f09f9880))))")
+    showName("overlong text", "30(31(30(06(550403) 0c(c0af))))")
+    showName("text that ends early", "30(31(30(06(550403) 0c([a] ec89))))")
+    showName("surrogate in text", "30(31(30(06(550403) 0c(eda080))))")
+}
+
+keys: -> Unit uses Console {
+    showKey("P-256", "30(30(06(2a8648ce3d0201) 06(2a8648ce3d030107)) 03(00 04 6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296 4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5))")
+    showKey("P-256 off the curve", "30(30(06(2a8648ce3d0201) 06(2a8648ce3d030107)) 03(00 04 01*64))")
+    showKey("P-256 compressed", "30(30(06(2a8648ce3d0201) 06(2a8648ce3d030107)) 03(00 02 01*32))")
+    showKey("P-384", "30(30(06(2a8648ce3d0201) 06(2b81040022)) 03(00 04 01*96))")
+    showKey("P-521", "30(30(06(2a8648ce3d0201) 06(2b81040023)) 03(00 04 01*132))")
+    showKey("implicit curve", "30(30(06(2a8648ce3d0201) 05()) 03(00 04 01*64))")
+    showKey("no curve", "30(30(06(2a8648ce3d0201)) 03(00 04 01*64))")
+    showKey("DSA", "30(30(06(2a8648ce380401) 30(02(0b) 02(05) 02(03))) 03(00 02(07)))")
+    showKey("Ed448", "30(30(06(2b6571)) 03(00 01*57))")
+    showKey("Ed25519 of 31 octets", "30(30(06(2b6570)) 03(00 01*31))")
+    showKey("RSA 2048", "30(30(06(2a864886f70d010101) 05()) 03(00 30(02(00 c1*256) 02(010001))))")
+    showKey("RSA 1024", "30(30(06(2a864886f70d010101) 05()) 03(00 30(02(00 c1*128) 02(010001))))")
+    showKey("RSA 8192", "30(30(06(2a864886f70d010101) 05()) 03(00 30(02(00 c1*1024) 02(010001))))")
+    showKey("RSA with an even exponent", "30(30(06(2a864886f70d010101) 05()) 03(00 30(02(00 c1*256) 02(04))))")
+    showKey("RSA with a negative modulus", "30(30(06(2a864886f70d010101) 05()) 03(00 30(02(c1*256) 02(03))))")
+}
+
+algorithms: -> Unit uses Console {
+    showAlgorithm("SHA-256 with RSA", "30(06(2a864886f70d01010b) 05())")
+    showAlgorithm("SHA-1 with RSA", "30(06(2a864886f70d010105) 05())")
+    showAlgorithm("MD5 with RSA", "30(06(2a864886f70d010104) 05())")
+    showAlgorithm("SHA-1 with ECDSA", "30(06(2a8648ce3d0401))")
+    showAlgorithm("SHA-256 with ECDSA", "30(06(2a8648ce3d040302))")
+    showAlgorithm("SHA-256 with ECDSA and NULL", "30(06(2a8648ce3d040302) 05())")
+    showAlgorithm("SHA-256 with ECDSA and a number", "30(06(2a8648ce3d040302) 02(01))")
+    showAlgorithm("SHA-512 with ECDSA", "30(06(2a8648ce3d040304))")
+    showAlgorithm("PSS without parameters", "30(06(2a864886f70d01010a))")
+    showAlgorithm("PSS with SHA-1", "30(06(2a864886f70d01010a) 30())")
+    showAlgorithm("PSS with parameters out of order", "30(06(2a864886f70d01010a) 30(a2(02(20)) a0(30(06(608648016503040201)))))")
+    showAlgorithm("unknown algorithm", "30(06(2a03) 30(02(01)))")
+    showAlgorithm("algorithm with two parameters", "30(06(2a03) 05() 05())")
+}
+
+extensions: -> Unit uses Console {
+    showExtension("unknown extension", "06(2a03) 04(ff)")
+    showExtension("unknown critical extension", "06(2a03) 01(ff) 04(ff)")
+    showExtension("criticality written as FALSE", "06(2a03) 01(00) 04()")
+    showExtension("criticality of 1", "06(2a03) 01(01) 04()")
+    showRest("extension twice", "a3(30(30(06(2a03) 04()) 30(06(2a03) 04())))")
+    showRest("no extensions", "a3(30())")
+    showExtension("path length without a CA", "06(551d13) 04(30(02(00)))")
+    showExtension("path length of six octets", "06(551d13) 04(30(01(ff) 02(010000000000)))")
+    showExtension("negative path length", "06(551d13) 04(30(01(ff) 02(ff)))")
+    showExtension("key usage without bits", "06(551d0f) 04(03(00))")
+    showExtension("key usage with set unused bits", "06(551d0f) 04(03(07 81))")
+    showExtension("no key purposes", "06(551d25) 04(30())")
+    showExtension("no alternative names", "06(551d11) 04(30())")
+    showExtension("host name above 127", "06(551d11) 04(30(82(c3a9)))")
+    showExtension("unknown form of name", "06(551d11) 04(30(89([a])))")
+    showExtension("name constraints", "06(551d1e) 01(ff) 04(30(a0(30(82([peer.test]))) a1(30(87(0a000000 ff000000)))))")
+    showExtension("name constraints with a distance", "06(551d1e) 01(ff) 04(30(a0(30(82([peer.test]) 80(01)))))")
+    showExtension("name constraints with five octets", "06(551d1e) 01(ff) 04(30(a0(30(87(0a000000ff)))))")
+    showExtension("name constraints out of order", "06(551d1e) 01(ff) 04(30(a1(30(82([a]))) a0(30(82([b])))))")
+    showExtension("name constraints with an empty list", "06(551d1e) 01(ff) 04(30(a0()))")
+}
+
+# Whether the last second of a validity that ends at this time, and the first of
+# one that begins there, is `expected` since 1970.
+showTime time: Text, expected: Long -> Unit uses Console {
+    false => ends!
+    false => begins!
+    timed("18([00010101000000Z])", time) -> x509.decode -> when {
+        Ok(ending) { ending -> isValidAt(expected) and not (ending -> isValidAt(expected + 1)) => ends! }
+        Err(error) { "$time: $(errorName(error))" -> println }
+    }
+    timed(time, "18([99991231235959Z])") -> x509.decode -> when {
+        Ok(beginning) { beginning -> isValidAt(expected) and not (beginning -> isValidAt(expected - 1)) => begins! }
+        Err(error) { "$time: $(errorName(error))" -> println }
+    }
+    ends! and begins! -> if { "$time = $expected" -> println } else { "$time is not $expected" -> println }
+}
+
+timed notBefore: Text, notAfter: Text -> [UInt8; ~] {
+    certificate("a0(02(02))", "02(01)", ed25519(), name(), "30($notBefore $notAfter)", ed25519Key(), "")
+}
+
+showInvalidTime time: Text -> Unit uses Console {
+    "accepted" => result!
+    timed("18([00010101000000Z])", time) -> x509.decode -> when {
+        Ok(ending) {}
+        Err(error) { errorName(error) => result! }
+    }
+    "$time: $(result!)" -> println
+}
+
+# The numbers are those of Python's datetime.
+times: -> Unit uses Console {
+    showTime("17([500101000000Z])", -631_152_000)
+    showTime("17([691231235959Z])", -1)
+    showTime("17([700101000000Z])", 0)
+    showTime("17([991231235959Z])", 946_684_799)
+    showTime("17([000229120000Z])", 951_825_600)
+    showTime("17([380119031407Z])", 2_147_483_647)
+    showTime("17([380119031408Z])", 2_147_483_648)
+    showTime("17([460101000000Z])", 2_398_377_600)
+    showTime("17([491231235959Z])", 2_524_607_999)
+    showTime("18([00010101000000Z])", -62_135_596_800)
+    showTime("18([20000229000000Z])", 951_782_400)
+    showTime("18([20380119031407Z])", 2_147_483_647)
+    showTime("18([20380119031408Z])", 2_147_483_648)
+    showTime("18([20460101000000Z])", 2_398_377_600)
+    showTime("18([20500101000000Z])", 2_524_608_000)
+    showTime("18([21000228235959Z])", 4_107_542_399)
+    showTime("18([21000301000000Z])", 4_107_542_400)
+    showTime("18([21060207062816Z])", 4_294_967_296)
+    showTime("18([24000229235959Z])", 13_574_649_599)
+    showTime("18([99991231235959Z])", 253_402_300_799)
+    timed("18([21600101000000Z])", "18([21700101000000Z])") -> x509.decode -> when {
+        Ok(future) {
+            [Long(1_800_000_000), 5_995_814_399, 5_995_814_400, 6_153_667_200, 6_311_433_600, 6_311_433_601, 1_700_847_104] => seconds
+            0 => index!
+            index! < (seconds -> len) -> while {
+                future -> isValidAt(seconds[index!]) => valid
+                "2160 to 2170 at $(seconds[index!]): $valid" -> println
+                index! + 1 => index!
+            }
+        }
+        Err(error) { "2160 to 2170: $(errorName(error))" -> println }
+    }
+    showInvalidTime("17([230229000000Z])")
+    showInvalidTime("17([240431000000Z])")
+    showInvalidTime("17([241301000000Z])")
+    showInvalidTime("17([240001000000Z])")
+    showInvalidTime("17([240100000000Z])")
+    showInvalidTime("17([240101240000Z])")
+    showInvalidTime("17([240101006000Z])")
+    showInvalidTime("17([240101000060Z])")
+    showInvalidTime("17([2401010000Z])")
+    showInvalidTime("17([240101000000])")
+    showInvalidTime("17([240101000000+0000])")
+    showInvalidTime("17([20240101000000Z])")
+    showInvalidTime("18([21000229000000Z])")
+    showInvalidTime("18([20240101000000.5Z])")
+    showInvalidTime("18([20240101000000])")
+    showInvalidTime("18([20240101000000+0000])")
+    showInvalidTime("18([240101000000Z])")
+    showInvalidTime("18([2024010100000AZ])")
+}
+
+hosts: -> Unit uses Console {
+    "82([peer.test]) 82([*.wild.test]) 82([a_b.peer.test]) 82([*.test]) 82([*]) 82([x*.part.test]) 82([rooted.test.]) 82([a..test])" => names
+    "82([127.0.0.9]) 82([2001:db8::9]) 82([999.0.0.1]) 86([uri.test]) 87(7f000001) 87(20010db8 00*11 01) 87(00*10 ffff 0a000001) 87(01020304ff)" => addresses
+    certificate("a0(02(02))", "02(01)", ed25519(), name(), validity(), ed25519Key(), "a3(30(30(06(551d11) 04(30($names $addresses)))))") => bytes
+    x509.decode(bytes) -> when {
+        Ok(server) {
+            [
+            "peer.test", "PEER.Test", "peer.test.", "peer.test..", ".peer.test", "", ".", "a_b.peer.test", "a-b.peer.test",
+            "a.wild.test", "A.WILD.TEST.", "a_b.wild.test", "a.b.wild.test", "wild.test", ".wild.test", "*.wild.test",
+            "other.test", "test", "*", "xy.part.test", "rooted.test", "rooted.test.", "a..test", "uri.test",
+            "peer.test:443", "peer.test/", "bücher.wild.test",
+            "127.0.0.1", "127.0.0.1.", "127.0.0.01", "127.1", "2130706433", "127.0.0.9", "999.0.0.1", "1.2.3.4",
+            "2001:db8::1", "2001:DB8::1", "2001:0db8:0000:0000:0000:0000:0000:0001", "2001:db8:0:0:0:0:0:1", "2001:db8::0.0.0.1",
+            "2001:db8::2", "2001:db8::9", "2001:db8:::1", "2001:db8::1::", "2001:db8:0:0:0:0:0:0:1", "2001:db8::00001", "2001:db8::1%1",
+            "[2001:db8::1]", "::ffff:10.0.0.1", "::FFFF:a00:1", "0:0:0:0:0:ffff:10.0.0.1", "10.0.0.1", "::ffff:10.0.0.256"] => hosts
+            0 => index!
+            index! < (hosts -> len) -> while {
+                server -> matchesHost(hosts[index!]) => matched
+                "host '$(hosts[index!])': $matched" -> println
+                index! + 1 => index!
+            }
+        }
+        Err(error) { "hosts: $(errorName(error))" -> println }
+    }
+}
+
+main {
+    fields()
+    keys()
+    algorithms()
+    extensions()
+    times()
+    hosts()
+}

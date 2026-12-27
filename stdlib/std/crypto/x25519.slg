@@ -1,19 +1,16 @@
 namespace std.crypto.x25519
 
+import std.crypto.bits as bits
 import std.crypto.field25519 as field
 import std.crypto.random as random
 
+# The scalar is secret and the bit index is public. The bit moves to the top of
+# its byte, so that only a constant power of two divides the secret.
 scalarBit scalar: [UInt8], bitIndex: Int -> UInt64 {
-    bitIndex % 8 => withinByte
-    1 => divisor!
-    0 => index!
-    index! < withinByte -> while {
-        divisor! * 2 => divisor!
-        index! + 1 => index!
-    }
-    UInt64(scalar[bitIndex / 8]) / UInt64(divisor!) % 2
+    UInt64(scalar[bitIndex / 8]) * (UInt64(7 - bitIndex % 8) -> bits.powerOfTwo64) / 128 % 2
 }
 
+# Exchanges both elements for swap 1 and rewrites the same values for swap 0.
 swapIf swap: UInt64, left: mut [UInt64; 16], right: mut [UInt64; 16] -> Unit {
     1 - swap => keep
     0 => index!
@@ -27,6 +24,8 @@ swapIf swap: UInt64, left: mut [UInt64; 16], right: mut [UInt64; 16] -> Unit {
 }
 
 impl [UInt8] {
+    # RFC 7748 X25519 of this private scalar and a peer coordinate. The ladder
+    # runs the same 255 steps with the same memory addresses for every scalar.
     public scalarMultiply: self, coordinate: [UInt8] -> [UInt8; 32] {
         field.byteZeros() => scalar!
         0 => scalarIndex!

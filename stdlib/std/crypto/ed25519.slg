@@ -6,6 +6,11 @@ import std.crypto.ed25519_error as errors
 import std.crypto.random as random
 import std.crypto.sha512 as sha512
 
+# RFC 8032 Ed25519. Key derivation and signing take the same steps and the same
+# memory addresses for every seed: the point formulas are complete, each table
+# entry is read for each digit, and the arithmetic modulo the group order
+# selects by multiplication. Verification handles only public data and branches
+# on the challenge.
 public struct Error {
     public kind: errors.Kind
 }
@@ -17,14 +22,34 @@ struct Point {
     t: [UInt64; 16]
 }
 
+# An affine point prepared as the right operand of an addition: y + x, y - x and
+# 2 * d * x * y.
+struct Multiple {
+    sum: [UInt64; 16]
+    difference: [UInt64; 16]
+    product: [UInt64; 16]
+}
+
+struct Difference {
+    value: [UInt64; 8]
+    borrow: UInt64
+}
+
 scalarZeros: -> [UInt8; 32] => [0; 32]
 signatureZeros: -> [UInt8; 64] => [0; 64]
 
-order: -> [UInt8; 32] => [
-237, 211, 245, 92, 26, 99, 18, 88,
-214, 156, 247, 162, 222, 249, 222, 20,
-0, 0, 0, 0, 0, 0, 0, 0,
-0, 0, 0, 0, 0, 0, 0, 16]
+# Scalars modulo the group order L use eight little-endian base-2^32 limbs and
+# Montgomery products with R = 2^256.
+order: -> [UInt64; 8] => [
+1_559_614_445, 1_477_600_026, 2_734_136_534, 350_157_278, 0, 0, 0, 268_435_456]
+
+orderRadix: -> [UInt64; 8] => [
+2_375_587_101, 3_605_803_380, 1_937_624_944, 3_337_575_412, 4_294_967_294, 4_294_967_295, 4_294_967_295, 268_435_455]
+
+orderSquaredRadix: -> [UInt64; 8] => [
+1_151_078_145, 2_751_861_219, 1_753_584_455, 3_490_585_511, 401_981_029, 3_471_602_642, 2_083_559_997, 60_375_323]
+
+orderInverse: -> UInt64 => 307_527_195
 
 curveDoubled: -> [UInt64; 16] => [
 61_785, 9_906, 39_828, 60_374,
@@ -44,24 +69,57 @@ sqrtMinusOne: -> [UInt64; 16] => [
 55_207, 15_867, 153, 11_085,
 57_099, 20_417, 9_344, 11_139]
 
-baseX: -> [UInt64; 16] => [
-54_554, 36_645, 11_616, 51_542,
-42_930, 38_181, 51_040, 26_924,
-56_412, 64_982, 57_905, 49_316,
-21_502, 52_590, 14_035, 8_553]
-
-baseY: -> [UInt64; 16] => [
-26_200, 26_214, 26_214, 26_214,
-26_214, 26_214, 26_214, 26_214,
-26_214, 26_214, 26_214, 26_214,
-26_214, 26_214, 26_214, 26_214]
-
-basePoint: -> Point {
-    baseX() => x
-    baseY() => y
-    x -> field.multiply(y) => t
-    Point { x: x, y: y, z: field.one(), t: t }
-}
+# Entry k holds k0 * B + k1 * 2^64 * B + k2 * 2^128 * B + k3 * 2^192 * B for the
+# bits k0 to k3 of k, as a Multiple of three little-endian 256-bit numbers.
+baseMultiples: -> [UInt64] => [
+1, 0, 0, 0,
+1, 0, 0, 0,
+0, 0, 0, 0,
+3_439_786_698_136_632_197, 14_957_349_120_074_583_577, 2_813_422_211_576_971_970, 562_841_351_747_844_709,
+11_317_608_560_831_009_086, 18_246_790_212_602_609_331, 11_943_973_047_390_669_321, 4_971_181_870_365_020_775,
+12_378_444_865_761_618_536, 2_799_523_883_842_716_830, 6_492_921_602_328_713_612, 8_003_313_702_089_287_080,
+14_783_740_771_619_173_653, 6_091_559_982_412_226_801, 12_805_769_747_760_940_773, 7_298_216_012_271_110_651,
+5_842_170_129_361_055_998, 6_023_523_312_426_415_387, 657_659_812_472_615_353, 2_378_742_529_234_359_888,
+10_853_362_862_225_417_889, 3_944_211_439_095_491_881, 4_186_928_285_587_710_997, 781_134_683_603_514_042,
+24_142_549_654_329_832, 9_769_209_377_700_974_176, 4_473_388_144_481_657_932, 2_804_292_201_554_890_539,
+14_660_827_256_423_998_116, 3_303_513_220_317_387_991, 14_778_970_012_413_805_302, 681_650_579_025_506_095,
+7_192_005_629_389_285_187, 342_165_275_471_362_670, 3_690_577_645_540_698_074, 6_000_607_006_412_948_970,
+6_357_680_520_245_907_106, 3_005_945_940_349_282_436, 3_107_017_803_493_852_635, 3_122_201_691_965_078_442,
+6_861_926_049_966_308_935, 17_864_152_807_741_694_136, 55_139_620_239_995_545, 1_370_477_365_345_899_857,
+8_689_718_374_979_902_718, 4_331_243_756_054_961_419, 15_713_026_114_437_367_306, 4_929_434_079_095_281_299,
+2_384_699_493_057_324_872, 16_654_308_539_299_401_463, 17_677_119_270_837_531_032, 2_783_565_851_311_488_333,
+2_977_492_035_401_103_854, 9_606_781_982_488_433_961, 16_134_773_300_117_434_609, 5_320_839_933_404_017_710,
+1_511_593_414_118_270_493, 1_809_665_601_360_177_562, 2_629_353_885_930_467_717, 5_629_411_451_563_994_562,
+1_578_235_954_561_942_604, 4_385_869_081_523_095_523, 5_879_837_247_110_490_152, 5_644_587_097_458_588_580,
+18_302_884_481_755_934_748, 10_798_747_942_095_960_927, 13_936_746_710_501_092_123, 8_246_128_109_439_898_380,
+11_921_314_117_406_630_942, 16_088_528_760_270_228_790, 18_333_832_322_876_873_438, 7_276_892_514_839_937_053,
+4_102_595_420_630_520_010, 17_255_653_525_843_253_500, 9_822_552_615_395_972_703, 8_013_247_810_328_626_927,
+10_661_088_717_820_189_700, 545_498_170_982_381_351, 15_545_722_873_945_823_261, 817_838_251_686_797_165,
+1_283_457_217_487_632_009, 9_300_291_704_414_916_138, 764_415_971_871_643_968, 4_693_077_026_056_988_360,
+11_992_466_360_795_667_136, 10_925_834_899_499_295_798, 12_100_032_823_744_518_086, 9_052_438_620_090_039_723,
+17_255_577_243_486_680_486, 11_701_652_763_191_388_648, 5_535_464_147_403_122_891, 5_048_916_412_661_088_435,
+15_280_459_908_247_837_302, 2_138_206_463_360_867_995, 273_699_376_486_046_048, 6_512_073_663_152_868_171,
+760_369_568_502_956_532, 9_322_082_736_777_256_768, 15_557_256_411_249_331_865, 5_017_054_585_450_075_584,
+18_371_140_357_057_540_484, 10_045_641_880_731_902_238, 5_420_611_420_382_340_941, 4_617_298_189_560_795_578,
+13_619_592_106_386_417_100, 3_943_346_763_662_550_598, 6_002_905_610_108_856_436, 5_197_811_211_012_435_535,
+4_324_558_243_894_327_296, 10_391_622_128_520_330_939, 4_053_215_648_957_449_335, 5_658_090_894_145_180_770,
+1_359_543_149_787_440_012, 13_414_616_530_487_144_973, 6_246_724_256_987_288_483, 7_762_264_335_658_481_988,
+3_047_219_814_535_254_534, 12_771_920_254_588_929_093, 5_812_859_491_727_397_534, 2_364_246_291_005_563_803,
+14_686_958_902_309_248_072, 4_385_945_910_039_808_864, 3_979_978_966_919_029_104, 8_940_076_628_044_089_478,
+9_058_027_057_111_268_810, 17_658_254_666_458_812_878, 687_896_376_935_062_813, 159_141_352_495_990_429,
+2_375_349_714_286_169_091, 3_406_703_274_914_975_237, 8_787_941_260_122_512_999, 4_094_336_698_367_218_819,
+2_587_337_420_892_739_039, 821_076_825_994_080_912, 13_238_910_932_343_412_844, 305_943_321_075_731_950,
+17_780_571_911_882_224_151, 14_290_406_613_737_001_484, 2_706_623_782_629_537_794, 1_674_300_750_072_973_118,
+4_427_577_609_178_446_276, 6_592_838_872_545_318_445, 15_686_126_891_718_496_946, 2_173_673_072_651_715_698,
+6_924_864_680_726_659_359, 2_645_790_553_625_331_715, 11_586_326_064_121_659_519, 6_902_685_543_459_609_382,
+3_532_240_173_805_468_580, 976_634_013_687_159_669, 10_943_409_245_172_800_647, 308_014_937_139_242_867,
+868_390_631_110_091_103, 1_981_460_857_375_580_812, 3_714_958_786_626_510_058, 903_565_437_353_125_263,
+10_225_145_556_638_699_596, 4_408_877_083_198_212_933, 12_569_841_328_376_343_651, 7_747_735_618_809_226_954,
+8_778_173_957_127_274_944, 9_124_221_017_030_397_892, 12_056_605_819_684_502_081, 711_054_126_150_159_050,
+4_319_251_058_001_995_903, 6_826_025_698_350_824_354, 16_473_711_303_297_729_357, 6_577_065_435_772_109_514,
+1_404_818_962_608_011_330, 8_781_839_457_595_759_243, 6_497_470_984_507_410_586, 690_504_667_729_821_634,
+11_720_841_556_914_010_172, 10_859_804_855_121_461_798, 15_342_615_056_871_646_117, 4_655_396_952_425_811_759,
+4_959_938_431_598_940_356, 9_883_592_509_709_682_100, 18_096_301_827_917_741_871, 7_618_235_311_216_491_876]
 
 identity: -> Point {
     Point { x: field.zeros(), y: field.one(), z: field.one(), t: field.zeros() }
@@ -91,22 +149,124 @@ replacePoint destination: mut Point, source: ref Point -> Unit {
     destination.t -> field.replace(source.t)
 }
 
-scalarBit scalar: [UInt8], bitIndex: Int -> UInt64 {
-    UInt64(scalar[bitIndex / 8]) / (UInt64(bitIndex % 8) -> bits.powerOfTwo64) % 2
+doublePoint point: ref Point -> Point {
+    point.x -> field.square => a
+    point.y -> field.square => b
+    point.z -> field.square -> field.multiplySmall(2) => c
+    a -> field.add(b) => h
+    h -> field.subtract(point.x -> field.add(point.y) -> field.square) => e
+    a -> field.subtract(b) => g
+    c -> field.add(g) => f
+    Point {
+        x: e -> field.multiply(f)
+        y: g -> field.multiply(h)
+        z: f -> field.multiply(g)
+        t: e -> field.multiply(h)
+    }
 }
 
-pointMultiply scalar: [UInt8], point: move Point -> Point {
-    identity() => result!
-    point => addend!
-    0 => bitIndex!
-    bitIndex! < 256 -> while {
-        scalarBit(scalar, bitIndex!) == 1 -> if {
-            pointAdd(result!, addend!) => nextResult
-            result! -> replacePoint(nextResult)
+addMultiple left: ref Point, right: ref Multiple -> Point {
+    left.y -> field.subtract(left.x) -> field.multiply(right.difference) => a
+    left.y -> field.add(left.x) -> field.multiply(right.sum) => b
+    left.t -> field.multiply(right.product) => c
+    left.z -> field.multiplySmall(2) => d
+    b -> field.subtract(a) => e
+    d -> field.subtract(c) => f
+    d -> field.add(c) => g
+    b -> field.add(a) => h
+    Point {
+        x: e -> field.multiply(f)
+        y: g -> field.multiply(h)
+        z: f -> field.multiply(g)
+        t: e -> field.multiply(h)
+    }
+}
+
+# The bit moves to the top of its byte, so that only a constant power of two
+# divides the scalar.
+scalarBit scalar: [UInt8], bitIndex: Int -> UInt64 {
+    UInt64(scalar[bitIndex / 8]) * (UInt64(7 - bitIndex % 8) -> bits.powerOfTwo64) / 128 % 2
+}
+
+unpackElement words: [UInt64; 12], start: Int -> [UInt64; 16] {
+    field.zeros() => output!
+    0 => index!
+    index! < 4 -> while {
+        words[start + index!] => word
+        word % 65_536 => output![index! * 4]
+        word / 65_536 % 65_536 => output![index! * 4 + 1]
+        word / 4_294_967_296 % 65_536 => output![index! * 4 + 2]
+        word / 281_474_976_710_656 => output![index! * 4 + 3]
+        index! + 1 => index!
+    }
+    output!
+}
+
+# The base-16 digits of a scalar below 2^256 for baseMultiples: digit i holds the
+# bits i, i + 64, i + 128 and i + 192.
+combDigits scalar: [UInt8] -> [UInt64; 64] {
+    [UInt64(0); 64] => digits!
+    0 => index!
+    index! < 64 -> while {
+        scalarBit(scalar, index!) + scalarBit(scalar, index! + 64) * 2 => low
+        scalarBit(scalar, index! + 128) + scalarBit(scalar, index! + 192) * 2 => high
+        low + high * 4 => digits![index!]
+        index! + 1 => index!
+    }
+    digits!
+}
+
+# Reads the whole table for every digit from 0 to 15 and keeps the entry whose
+# mask is all ones. The digit has to be read from an array. If the optimizer can
+# derive its range, it turns the mask into a condition and then into a branch.
+baseMultiple digit: UInt64 -> Multiple {
+    baseMultiples() => table
+    [UInt64(0); 12] => words!
+    0 => entry!
+    entry! < 16 -> while {
+        1 - ((UInt64(entry!) -> bits.xor64(digit)) + 15) / 16 => wanted
+        wanted * 18_446_744_073_709_551_615 => mask
+        0 => index!
+        index! < 12 -> while {
+            words![index!] + (table[entry! * 12 + index!] -> bits.and64(mask)) => words![index!]
+            index! + 1 => index!
         }
-        pointAdd(addend!, addend!) => nextAddend
-        addend! -> replacePoint(nextAddend)
-        bitIndex! + 1 => bitIndex!
+        entry! + 1 => entry!
+    }
+    Multiple {
+        sum: unpackElement(words!, 0)
+        difference: unpackElement(words!, 4)
+        product: unpackElement(words!, 8)
+    }
+}
+
+# scalar * B for a scalar below 2^256, in 64 doublings and 64 additions.
+baseMultiply scalar: [UInt8] -> Point {
+    combDigits(scalar) => digits
+    identity() => result!
+    63 => digitIndex!
+    digitIndex! >= 0 -> while {
+        baseMultiple(digits[digitIndex!]) => multiple
+        doublePoint(result!) => doubled
+        addMultiple(doubled, multiple) => next
+        result! -> replacePoint(next)
+        digitIndex! - 1 => digitIndex!
+    }
+    result!
+}
+
+# scalar * point for public arguments: the duration depends on the scalar.
+publicMultiply scalar: [UInt8], point: ref Point -> Point {
+    identity() => result!
+    255 => bitIndex!
+    bitIndex! >= 0 -> while {
+        doublePoint(result!) => doubled
+        result! -> replacePoint(doubled)
+        scalarBit(scalar, bitIndex!) == 1 -> if {
+            pointAdd(result!, point) => next
+            result! -> replacePoint(next)
+        }
+        bitIndex! - 1 => bitIndex!
     }
     result!
 }
@@ -202,101 +362,119 @@ decodePoint encoded: [UInt8] -> Result<Point, Error> {
         z: field.one()
         t: t
     } => point
-    pointAdd(point, point) => doubled
-    pointAdd(doubled, doubled) => quadrupled
-    pointAdd(quadrupled, quadrupled) => octupled
+    doublePoint(point) => doubled
+    doublePoint(doubled) => quadrupled
+    doublePoint(quadrupled) => octupled
     isIdentityPoint(octupled) -> if {
         Result<Point, Error>.Err(Error { kind: errors.Kind.InvalidPoint }) -> return
     }
     Result<Point, Error>.Ok(point)
 }
 
-scalarGreaterOrEqual left: [UInt8], right: [UInt8] -> Bool {
-    true => greaterOrEqual!
-    false => decided!
-    31 => index!
-    index! >= 0 -> while {
-        not decided! and left[index!] != right[index!]
-            -> if {
-                left[index!] > right[index!] => greaterOrEqual!
-                true => decided!
-            }
-        index! - 1 => index!
+decodeScalar bytes: [UInt8], offset: Int -> [UInt64; 8] {
+    [UInt64(0); 8] => output!
+    0 => index!
+    index! < 8 -> while {
+        offset + index! * 4 => low
+        UInt64(bytes[low]) + UInt64(bytes[low + 1]) * 256 => lower
+        UInt64(bytes[low + 2]) + UInt64(bytes[low + 3]) * 256 => upper
+        lower + upper * 65_536 => output![index!]
+        index! + 1 => index!
     }
-    greaterOrEqual!
+    output!
 }
 
-scalarSubtractOrder value: mut [UInt8; 32] -> Unit {
+encodeScalar value: [UInt64; 8] -> [UInt8; 32] {
+    scalarZeros() => output!
+    0 => index!
+    index! < 8 -> while {
+        value[index!] => limb
+        UInt8(limb % 256) => output![index! * 4]
+        UInt8(limb / 256 % 256) => output![index! * 4 + 1]
+        UInt8(limb / 65_536 % 256) => output![index! * 4 + 2]
+        UInt8(limb / 16_777_216) => output![index! * 4 + 3]
+        index! + 1 => index!
+    }
+    output!
+}
+
+# value - L modulo 2^256. The borrow is one when value < L.
+subtractOrder value: [UInt64; 8] -> Difference {
     order() => modulus
+    [UInt64(0); 8] => output!
     UInt64(0) => borrow!
     0 => index!
-    index! < 32 -> while {
-        UInt64(modulus[index!]) + borrow! => removed
-        UInt64(value[index!]) >= removed -> if {
-            UInt8(UInt64(value[index!]) - removed) => value[index!]
-            0 => borrow!
-        } else {
-            UInt8(UInt64(value[index!]) + 256 - removed) => value[index!]
-            1 => borrow!
-        }
+    index! < 8 -> while {
+        value[index!] + 4_294_967_296 - modulus[index!] - borrow! => part
+        part % 4_294_967_296 => output![index!]
+        1 - part / 4_294_967_296 => borrow!
         index! + 1 => index!
     }
+    Difference { value: output!, borrow: borrow! }
 }
 
-scalarDoubleAdd value: mut [UInt8; 32], addedBit: UInt8 -> Unit {
-    UInt64(addedBit) => carry!
+# Reduces a value below 2 * L.
+reduceOnce value: [UInt64; 8] -> [UInt64; 8] {
+    subtractOrder(value) => reduced
+    [UInt64(0); 8] => output!
     0 => index!
-    index! < 32 -> while {
-        UInt64(value[index!]) * 2 + carry! => doubled
-        UInt8(doubled % 256) => value[index!]
-        doubled / 256 => carry!
+    index! < 8 -> while {
+        value[index!] * reduced.borrow + reduced.value[index!] * (1 - reduced.borrow) => output![index!]
         index! + 1 => index!
     }
-    scalarGreaterOrEqual(value, order()) -> if { value -> scalarSubtractOrder }
+    output!
 }
 
-scalarReduce wide: [UInt8] -> [UInt8; 32] {
-    scalarZeros() => result!
-    Int(wide -> len) * 8 - 1 => bitIndex!
-    bitIndex! >= 0 -> while {
-        UInt8(UInt64(wide[bitIndex! / 8]) / (UInt64(bitIndex! % 8) -> bits.powerOfTwo64) % 2) => bit
-        scalarDoubleAdd(result!, bit)
-        bitIndex! - 1 => bitIndex!
-    }
-    result!
-}
-
-scalarAdd left: [UInt8], right: [UInt8] -> [UInt8; 32] {
-    scalarZeros() => result!
+scalarAdd left: [UInt64; 8], right: [UInt64; 8] -> [UInt64; 8] {
+    [UInt64(0); 8] => sum!
     UInt64(0) => carry!
     0 => index!
-    index! < 32 -> while {
-        UInt64(left[index!]) + UInt64(right[index!]) + carry! => sum
-        UInt8(sum % 256) => result![index!]
-        sum / 256 => carry!
+    index! < 8 -> while {
+        left[index!] + right[index!] + carry! => part
+        part % 4_294_967_296 => sum![index!]
+        part / 4_294_967_296 => carry!
         index! + 1 => index!
     }
-    scalarGreaterOrEqual(result!, order()) -> if { result! -> scalarSubtractOrder }
-    result!
+    reduceOnce(sum!)
 }
 
-scalarMultiply left: [UInt8], right: [UInt8] -> [UInt8; 32] {
-    scalarZeros() => result!
-    scalarReduce(left) => addend!
-    0 => bitIndex!
-    bitIndex! < 256 -> while {
-        scalarBit(right, bitIndex!) == 1 -> if {
-            scalarAdd(result!, addend!) => sum
-            0 => copyIndex!
-            copyIndex! < 32 -> while {
-                sum[copyIndex!] => result![copyIndex!]
-                copyIndex! + 1 => copyIndex!
-            }
+# Montgomery product left * right / 2^256 mod L for left < 2^256 and right < L.
+# The running sum stays below 2 * L after each step, so it fits eight limbs.
+scalarProduct left: [UInt64; 8], right: [UInt64; 8] -> [UInt64; 8] {
+    order() => modulus
+    [UInt64(0); 8] => accumulator!
+    0 => outer!
+    outer! < 8 -> while {
+        left[outer!] => factor
+        UInt64(0) => carry!
+        0 => index!
+        index! < 8 -> while {
+            accumulator![index!] + factor * right[index!] + carry! => sum
+            sum % 4_294_967_296 => accumulator![index!]
+            sum / 4_294_967_296 => carry!
+            index! + 1 => index!
         }
-        scalarDoubleAdd(addend!, 0)
-        bitIndex! + 1 => bitIndex!
+        carry! => top
+        accumulator![0] * orderInverse() % 4_294_967_296 => quotient
+        (accumulator![0] + quotient * modulus[0]) / 4_294_967_296 => carry!
+        1 => shift!
+        shift! < 8 -> while {
+            accumulator![shift!] + quotient * modulus[shift!] + carry! => sum
+            sum % 4_294_967_296 => accumulator![shift! - 1]
+            sum / 4_294_967_296 => carry!
+            shift! + 1 => shift!
+        }
+        top + carry! => accumulator![7]
+        outer! + 1 => outer!
     }
-    result!
+    reduceOnce(accumulator!)
+}
+
+# A 64-byte digest as a little-endian number modulo L.
+reduceDigest digest: [UInt8; 64] -> [UInt64; 8] {
+    scalarProduct(decodeScalar(digest, 0), orderRadix()) => low
+    scalarProduct(decodeScalar(digest, 32), orderSquaredRadix()) => high
+    scalarAdd(low, high)
 }
 
 appendBytes destination: mut [UInt8; ~], source: [UInt8] -> Unit {
@@ -315,42 +493,52 @@ hashParts first: [UInt8], second: [UInt8], third: [UInt8] -> [UInt8; 64] {
     joined! -> sha512.digest
 }
 
+# RFC 8032 section 5.1.5: the clamped private scalar and the nonce prefix.
+struct Expanded {
+    scalar: [UInt8; 32]
+    prefix: [UInt8; 32]
+}
+
+expand seed: [UInt8] -> Expanded {
+    seed -> sha512.digest => digest
+    scalarZeros() => scalar!
+    scalarZeros() => prefix!
+    0 => index!
+    index! < 32 -> while {
+        digest[index!] => scalar![index!]
+        digest[index! + 32] => prefix![index!]
+        index! + 1 => index!
+    }
+    scalar![0] - scalar![0] % 8 => scalar![0]
+    scalar![31] % 64 + 64 => scalar![31]
+    Expanded { scalar: scalar!, prefix: prefix! }
+}
+
+encodeMultiple scalar: [UInt8] -> [UInt8; 32] {
+    baseMultiply(scalar) => point
+    encodePoint(point)
+}
+
 impl [UInt8] {
     public publicKey: self -> Result<[UInt8; 32], Error> {
         (self -> len) == 32 -> unless {
             Result<[UInt8; 32], Error>.Err(Error { kind: errors.Kind.InvalidLength }) -> return
         }
-        self -> sha512.digest => expanded!
-        expanded![0] - expanded![0] % 8 => expanded![0]
-        expanded![31] % 64 + 64 => expanded![31]
-        scalarZeros() => privateScalar!
-        0 => index!
-        index! < 32 -> while {
-            expanded![index!] => privateScalar![index!]
-            index! + 1 => index!
-        }
-        pointMultiply(privateScalar!, basePoint()) => publicPoint
-        Result<[UInt8; 32], Error>.Ok(encodePoint(publicPoint))
+        expand(self) => expanded
+        Result<[UInt8; 32], Error>.Ok(encodeMultiple(expanded.scalar))
     }
 
     public sign: self, message: [UInt8] -> Result<[UInt8; 64], Error> {
-        self -> publicKey? => publicBytes
-        self -> sha512.digest => expanded!
-        expanded![0] - expanded![0] % 8 => expanded![0]
-        expanded![31] % 64 + 64 => expanded![31]
-        scalarZeros() => privateScalar!
-        scalarZeros() => prefix!
-        0 => index!
-        index! < 32 -> while {
-            expanded![index!] => privateScalar![index!]
-            expanded![index! + 32] => prefix![index!]
-            index! + 1 => index!
+        (self -> len) == 32 -> unless {
+            Result<[UInt8; 64], Error>.Err(Error { kind: errors.Kind.InvalidLength }) -> return
         }
-        hashParts(prefix!, [], message) -> scalarReduce => nonce
-        pointMultiply(nonce, basePoint()) => noncePoint
-        encodePoint(noncePoint) => encodedNonce
-        hashParts(encodedNonce, publicBytes, message) -> scalarReduce => challenge
-        scalarAdd(nonce, scalarMultiply(challenge, scalarReduce(privateScalar!))) => response
+        expand(self) => expanded
+        encodeMultiple(expanded.scalar) => publicBytes
+        reduceDigest(hashParts(expanded.prefix, [], message)) => nonce
+        encodeMultiple(encodeScalar(nonce)) => encodedNonce
+        reduceDigest(hashParts(encodedNonce, publicBytes, message)) => challenge
+        scalarProduct(decodeScalar(expanded.scalar, 0), orderSquaredRadix()) => privateScalar
+        encodeScalar(scalarAdd(nonce, scalarProduct(challenge, privateScalar))) => response
         signatureZeros() => signature!
         0 => outputIndex!
         outputIndex! < 32 -> while {
@@ -374,14 +562,15 @@ impl [UInt8] {
             signature[index! + 32] => response![index!]
             index! + 1 => index!
         }
-        scalarGreaterOrEqual(response!, order()) -> if {
+        subtractOrder(decodeScalar(response!, 0)) => reduced
+        reduced.borrow == 1 -> unless {
             Result<Bool, Error>.Err(Error { kind: errors.Kind.InvalidScalar }) -> return
         }
         decodePoint(self)? => publicPoint
         decodePoint(encodedNonce!)? => noncePoint
-        hashParts(encodedNonce!, self, message) -> scalarReduce => challenge
-        pointMultiply(response!, basePoint()) => left
-        pointMultiply(challenge, publicPoint) => challengedPublic
+        reduceDigest(hashParts(encodedNonce!, self, message)) => challenge
+        baseMultiply(response!) => left
+        publicMultiply(encodeScalar(challenge), publicPoint) => challengedPublic
         pointAdd(noncePoint, challengedPublic) => right
         encodePoint(left) => leftBytes
         encodePoint(right) => rightBytes
