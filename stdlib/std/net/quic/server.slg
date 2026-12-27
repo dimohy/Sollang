@@ -189,6 +189,11 @@ closingPatience: -> Long => 100
 # How long the program can handle events before datagrams are received again.
 eventTime: -> UInt64 => 5_000
 
+# How long datagrams are received at most before a program that was away for so long
+# gets the next event. A slow machine needs a part of that time to catch up, or the
+# peer sends again what only waits in the socket. A deadline still means something.
+servingTime away: UInt64 -> UInt64 => larger(eventTime(), smaller(away / 2, 100_000))
+
 # Answers in one second to datagrams that belong to no connection, other than Retry
 # packets.
 answerLimit: -> Int => 1_000
@@ -1028,12 +1033,14 @@ impl Server {
         event
     }
 
-    # Serves all connections until something has happened, and returns it. A deadline
-    # in the past makes one round without waiting. The server stays usable after
+    # Serves all connections until something has happened, and returns it. With a
+    # deadline in the past it serves without waiting. The server stays usable after
     # every error. One of the socket can come again at once.
     public next: mut self, control: Control -> Result<Event, Error> uses Network, Random, Clock {
         control.cancellation.requested
             -> if { Result<Event, Error>.Err(Error.Cancelled) -> return }
+        self -> clock => start
+        start - self.servedAt => away!
         false => isLast!
         true -> while {
             self -> clock => now
@@ -1047,7 +1054,9 @@ impl Server {
                 }
                 isLast! -> if { Result<Event, Error>.Err(Error.TimedOut) -> return }
             }
-            self -> serve(now)? => isBusy
+            self -> serveAll(now, away!)? => isBusy
+            # From now on only this call waits.
+            0 => away!
             self.isLeaving and (self -> isEmpty)
                 -> if { Result<Event, Error>.Ok(Event.Stopped) -> return }
             self -> remaining(control)? => left
@@ -1055,6 +1064,17 @@ impl Server {
             isBusy or isLast! -> unless { self -> wait(left)? }
         }
         Result<Event, Error>.Err(Error.TimedOut)
+    }
+
+    # Serves until the socket is empty, but not for longer than `servingTime`. The clients
+    # can send whole windows while a program works for long after an event, and with a
+    # single round they would wait for the program again after every `roundLimit` datagrams.
+    # A quick program reads between the rounds instead.
+    serveAll: mut self, start: UInt64, away: UInt64 -> Result<Bool, Error> uses Network, Random, Clock {
+        self -> serve(start)? => isBusy!
+        away >= eventTime() and self.fullRounds > 0 and self.servedAt - start < servingTime(away)
+            -> while { self -> serve(self.servedAt)? => isBusy! }
+        Result<Bool, Error>.Ok(isBusy!)
     }
 
     # Sends, receives, answers one new client and runs the timers. Returns whether

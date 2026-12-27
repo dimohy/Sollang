@@ -28,7 +28,7 @@ def main():
     servers.register(servers.Peer("aioquic", lambda: Program(SERVERS / "reference.py", True), refusal=40, overflows=True))
     servers.register(servers.Peer(".NET", lambda: Program(support.dotnet(SERVERS / "msquic.cs"), False, dotnet=True), version_2=False, options=False))
     for at, path in enumerate(options.server, 1):
-        servers.register(servers.Peer(f"Sollang {at}", lambda path=path: Program.of(path)))
+        servers.register(servers.Peer(f"Sollang {at}", lambda path=path: Program.of(path), catches_up=True))
     if options.limited:
         limits.register(Program.of(options.limited))
     if unknown := set(options.without) - {item.name.split(":")[0] for item in CASES}:

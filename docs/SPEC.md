@@ -5154,8 +5154,10 @@ AES-128-GCM, which every implementation of TLS 1.3 has.
 One thread serves all connections. `Server.next(control)` sends, receives, repeats
 packets and runs timers until something has happened, and returns it as an `Event`.
 No other call waits, so a program that works for a long time between two calls of
-`next` delays all of its clients. A deadline in the past makes one round without
-waiting. `TimedOut`, `Cancelled` and a socket error leave the server usable.
+`next` delays all of its clients. The next call then catches up first: it receives for
+up to half of the time that the program was away, for at least 5 and at most 100
+milliseconds, before it returns an event. With a deadline in the past `next` serves
+without waiting. `TimedOut`, `Cancelled` and a socket error leave the server usable.
 `flush()` sends what can leave at once, for a program that has to work before its
 next call.
 
@@ -5308,10 +5310,11 @@ One thread serves the connection, as with the server. `Client.next(control)` sen
 receives, repeats packets and runs timers until something has happened, and returns it
 as an event of `std.net.quic.core`. Apart from `connect`, `deliver` and, for a full
 socket, `close`, no other call waits, so a program that works for a long time between
-two calls of `next` delays the connection. What the program writes, and the credit for
-what it reads, leave with the next call of `next`; `flush()` sends what can leave at
-once. A deadline in the past makes one round without waiting. `TimedOut`, `Cancelled`
-and a socket error leave the client usable.
+two calls of `next` delays the connection. The next call then catches up as that of the
+server does. What the program writes, and the credit for what it reads, leave with the
+next call of `next`; `flush()` sends what can leave at once. With a deadline in the past
+`next` serves without waiting. `TimedOut`, `Cancelled` and a socket error leave the
+client usable.
 
 `read`, `write`, `finish`, `reset`, `stopSending`, `awaitDelivery` and the events
 `Readable`, `Writable` and `Delivered` work as for the server, with the ID of a stream

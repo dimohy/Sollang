@@ -8,6 +8,7 @@ import support, wire
 from support import case
 from wire import ALPN, APPLICATION, GROUPS, HANDSHAKE, INITIAL, KEY_SHARE, PARAMETERS, PING, SIGNATURES, VERSIONS
 from wire import ack, challenge, close, crypto, key_shares, message, new_id, number, opaque, stream
+from world import QUIET
 
 NO_ERROR, INTERNAL, REFUSED, FLOW, LIMIT, STATE, SIZE, ENCODING, PARAMETER, IDENTIFIERS, VIOLATION, TOKEN, APPLICATION_ERROR, \
     CRYPTO_BUFFER, KEY_UPDATE, AEAD_LIMIT, NO_PATH, VERSION = range(18)
@@ -687,7 +688,7 @@ def ended_connections(world):
     # 10.2: they last for three probe timeouts, and the client can make this time long.
     clients = []
     for _ in range(300):
-        client = world.client(change={wire.ACK_DELAY: 16_383})
+        client = world.client(change={wire.ACK_DELAY: 16_383, wire.IDLE: QUIET})
         client.send_hello()
         assert client.wait(lambda: client.confirmed or client.closes), "no answer"
         if client.closes:
@@ -787,8 +788,25 @@ def draining_state(world):
 
 # Many clients
 
+class RealClient:
+    """A client that comes in the middle of a flood. Up to 250 handshakes are in front of it, and a server with memory
+    checks needs far more time for each of them than a usual one, so its patience depends on a client that is alone."""
+
+    def __init__(self, world):
+        self.world, self.patience = world, 60
+        self.patience = max(5, 500 * self.time())
+
+    def time(self):
+        began = time.monotonic()
+        self.world.echo(self.world.established(self.world.client().handshake(self.patience)))
+        taken = time.monotonic() - began
+        assert taken < self.patience, f"a real client waited for more than {self.patience:.1f} s"
+        return taken
+
+
 @case("flood: 1,000 half-open handshakes next to a real client", hostile=True, cost=4)
 def half_open(world):
+    real = RealClient(world)
     sockets = []
     for at in range(1000):
         client = wire.Client(world.server.address)
@@ -796,9 +814,7 @@ def half_open(world):
         client.transmit(client.packet(INITIAL, crypto(0, client.hello), pad=1200))
         sockets.append(client.socket)
         if at % 250 == 249:
-            began = time.monotonic()
-            world.echo(world.connect())
-            assert time.monotonic() - began < 5, "a real client waited for more than 5 s"
+            real.time()
     for plain in sockets:
         plain.close()
 
@@ -806,12 +822,11 @@ def half_open(world):
 @case("flood: 300 handshakes that never end next to a real client", hostile=True, cost=4)
 def endless_handshakes(world):
     # These clients have proven their addresses, so only their number can be limited.
+    real = RealClient(world)
     for at in range(300):
         halfway(world)
         if at % 100 == 99:
-            began = time.monotonic()
-            world.echo(world.connect())
-            assert time.monotonic() - began < 5, "a real client waited for more than 5 s"
+            real.time()
 
 
 @case("flood: 500 partial hellos next to a real client", hostile=True, cost=4)

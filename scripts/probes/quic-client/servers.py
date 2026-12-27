@@ -16,12 +16,12 @@ def stream(index, data):
 
 class Peer:
     """A server program. `version_2` tells that it speaks version 2, `options` that it has Retry and key updates of
-    its own, `refusal` is its alert for an unknown application protocol, and `overflows` tells that its socket drops
-    datagrams of many clients."""
+    its own, `refusal` is its alert for an unknown application protocol, `overflows` tells that its socket drops
+    datagrams of many clients, and `catches_up` that it receives everything after its program has worked for long."""
 
-    def __init__(self, name, program, version_2=True, options=True, refusal=120, overflows=False):
+    def __init__(self, name, program, version_2=True, options=True, refusal=120, overflows=False, catches_up=False):
         self.name, self.program, self.version_2, self.options = name, program, version_2, options
-        self.refusal, self.overflows = refusal, overflows
+        self.refusal, self.overflows, self.catches_up = refusal, overflows, catches_up
 
     @property
     def is_dotnet(self):
@@ -107,14 +107,30 @@ def register(peer):
 
     def seldom(world):
         """Each call of `next` takes everything that has arrived, so few calls are enough."""
+        # With 64 datagrams for each call it would take 12 s. aioquic can leave its slow start when the round trips
+        # become longer; then each call brings only one datagram more than the one before, which takes 22 s.
+        limit = 30 if peer.name == "aioquic" else 10
         server = world.server(peer.program())
         with world.route(server) as (address, _):
             began = time.monotonic()
             client = world.client(address, "request 0 send 3000000", "wait", "close 7", busy=300, window=8_000_000, streamwindow=8_000_000)
             client.finish("connected 1", stream(1, pattern(3_000_000)), "done", timeout=60)
-            assert time.monotonic() - began < 9, f"{time.monotonic() - began:.1f} s for 3 MB"
+            assert time.monotonic() - began < limit, f"{time.monotonic() - began:.1f} s for 3 MB"
 
     register_case("a program that calls the library three times in a second", seldom, cost=2)
+
+    def seldom_server(world):
+        """The same for an upload. With 64 datagrams for each call it would take 14 s."""
+        data = pattern(3_000_000)
+        server = world.server(peer.program(), busy=300, window=8_000_000, streamwindow=8_000_000)
+        with world.route(server) as (address, _):
+            began = time.monotonic()
+            client = world.client(address, "request 3000000 sink", "wait", "close 7")
+            client.finish("connected 1", stream(1, f"{digest(data)}\n".encode()), "done", timeout=60)
+            assert time.monotonic() - began < 12, f"{time.monotonic() - began:.1f} s for 3 MB"
+
+    if peer.catches_up:
+        register_case("a server that calls the library three times in a second", seldom_server, cost=2)
 
     def late(jitter, seconds):
         def action(world):

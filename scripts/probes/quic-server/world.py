@@ -3,6 +3,11 @@ import contextlib, os
 import support, wire
 
 
+# The time in milliseconds after which quiet connections of a hostile case end. A server with memory checks needs
+# more than the usual 30 seconds for hundreds of handshakes.
+QUIET = 300_000
+
+
 def codes(values):
     return " or ".join("no close" if value is None else hex(value) for value in values)
 
@@ -19,12 +24,14 @@ class World:
         name = options.pop("identity", "p256")
         self.identity = support.identity("direct" if program.dotnet and name == "p256" else name)
         self.hostile = options.pop("hostile", False)
+        if self.hostile:
+            options = {"idle": QUIET, "seconds": QUIET // 1000, **options}
         self.program, self.options, self.clients, self.count = program, options, [], 0
         self.server = support.Server(program, self.identity, options)
 
     def run(self, action):
         try:
-            neighbour = self.connect() if self.hostile else None
+            neighbour = self.connect(change={wire.IDLE: QUIET}) if self.hostile else None
             action(self)
             if neighbour:
                 self.echo(neighbour)
