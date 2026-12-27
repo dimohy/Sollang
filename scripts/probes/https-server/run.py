@@ -20,15 +20,22 @@ class Server:
     """One run of the probe, whose output lines can be awaited."""
 
     def __init__(self, alpn=0, wait=20000, drain=20000, head=2048, connections=1, cancelled=0):
-        self.port = free_port()
         self.folder = pathlib.Path(tempfile.mkdtemp(dir=ROOT))
-        (self.folder / "case.bin").write_bytes(struct.pack("<8I", self.port, 0, alpn, wait, drain, head, connections, cancelled))
         IDENTITY.write(self.folder)
-        self.process = subprocess.Popen([EXE], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=self.folder)
         CURRENT.server = self
+        # On Linux a closed connection of an earlier run can still block a port that free_port accepts.
+        for _ in range(5):
+            self.port = free_port()
+            (self.folder / "case.bin").write_bytes(struct.pack("<8I", self.port, 0, alpn, wait, drain, head, connections, cancelled))
+            if self.start() or self.lines != ["setup-error=socket"]:
+                break
+        assert "listening" in self.lines, self.lines
+
+    def start(self):
+        self.process = subprocess.Popen([EXE], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=self.folder)
         self.lines, self.changed, self.ended = [], threading.Condition(), False
         threading.Thread(target=self.follow, daemon=True).start()
-        assert self.wait_for("listening"), self.lines
+        return self.wait_for("listening")
 
     def follow(self):
         for line in self.process.stdout:
@@ -67,8 +74,9 @@ class Raw:
 
     def __init__(self, server, alpn=("http/1.1",)):
         self.plain = socket.create_connection(("127.0.0.1", server.port), 20)
+        self.plain.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.secure = context(alpn).wrap_socket(self.plain, server_hostname="peer.test", suppress_ragged_eofs=False)
-        self.buffer, self.state = b"", "open"
+        self.buffer, self.state = bytearray(), "open"
 
     def send(self, data, size=0):
         for at in range(0, len(data), size or len(data) or 1):
@@ -96,7 +104,7 @@ class Raw:
         head, _, self.buffer = self.buffer.partition(b"\r\n\r\n")
         lines = head.decode().split("\r\n")
         fields = {name.lower(): value.strip() for name, _, value in (line.partition(":") for line in lines[1:])}
-        body = b""
+        body = bytearray()
         if fields.get("transfer-encoding") == "chunked":
             while True:
                 while b"\r\n" not in self.buffer:
@@ -108,7 +116,8 @@ class Raw:
                     if not self.more():
                         return int(lines[0].split()[1]), fields, None
                 assert self.buffer[size:size + 2] == b"\r\n"
-                body, self.buffer = body + self.buffer[:size], self.buffer[size + 2:]
+                body += self.buffer[:size]
+                self.buffer = self.buffer[size + 2:]
                 if size == 0:
                     break
         elif not bodiless:
@@ -125,12 +134,14 @@ class Raw:
         return self.state
 
     def end(self):
-        """Sends close_notify and waits for the server's."""
+        """Sends close_notify and returns whether the server's arrived."""
         try:
             self.secure.unwrap()
+            return True
         except OSError:
-            pass
-        self.plain.close()
+            return False
+        finally:
+            self.plain.close()
 
     def drop(self, reset=False):
         """Closes TCP without close_notify."""
@@ -207,8 +218,7 @@ def large(target, size):
     def act(peer):
         peer.send(request("GET", target))
         status, _, body = peer.response()
-        peer.end()
-        return (status, body) == (200, pattern(size))
+        return peer.end() and (status, body) == (200, pattern(size))
     return act
 
 
@@ -223,6 +233,27 @@ def early(peer):
     return (status, fields["connection"], ended) == (413, "close", "closed") or f"{status} {fields} {ended}"
 
 
+def endless(peer):
+    """The server refuses content whose end never comes, and stops discarding it."""
+    peer.send(request("POST", "/early", fields=["Content-Length: 1000000000"]))
+    got, sent = peer.response(), 0
+    try:
+        while sent < 100 * MIB:
+            peer.send(bytes(16000))
+            sent += 16000
+    except OSError:
+        pass
+    peer.drop()
+    return got[0] == 413 and sent < 50 * MIB or f"{got} {sent}"
+
+
+def head_only(peer):
+    """The program passes no content although the head declares one byte."""
+    peer.send(request("HEAD", "/wrong") + GET)
+    first, second = peer.response(bodiless=True), peer.response()
+    return (first[0], first[1]["content-length"], second[2]) == (200, "1", pattern(3)) and peer.end() or f"{first} {second}"
+
+
 def answers(data, outcome, response=None):
     """Sends raw bytes and expects at most one response before `outcome`."""
     def act(peer):
@@ -230,7 +261,7 @@ def answers(data, outcome, response=None):
         got = peer.response() if response else None
         ended = peer.rest()
         peer.drop()
-        return (not response or got[0] == response) and ended == outcome or f"{got} {ended} {peer.buffer[:80]}"
+        return (not response or got[0] == response) and ended == outcome and not peer.buffer or f"{got} {ended} {peer.buffer[:80]}"
     return act
 
 
@@ -240,18 +271,29 @@ def cut(peer):
     return (status, fields["content-length"], body, peer.buffer, peer.state) == (200, "100", None, pattern(50), "cut")
 
 
-def leaves(data, notify, reset=False):
+def leaves(data, notify):
     def act(peer):
         peer.send(data)
-        peer.end() if notify else peer.drop(reset)
+        if notify:
+            return peer.end()
+        peer.drop()
         return True
     return act
+
+
+def resets(peer):
+    """The client goes away while the response is being sent."""
+    peer.send(request("GET", "/bytes/15000000"))
+    started = peer.more()
+    peer.drop(reset=True)
+    return started
 
 
 def slow_head(peer):
     peer.send(b"GET /echo HTTP/1.1\r\n")
     ended = peer.rest()
-    return ended == "cut" or ended
+    # Only reading has failed, so the server still announces the end.
+    return ended == "closed" or ended
 
 
 def slow_reader(peer):
@@ -270,8 +312,7 @@ def next_client(first):
         peer = Raw(server)
         peer.send(request("GET", "/bytes/3"))
         got = peer.response()
-        peer.end()
-        return got[2] == pattern(3) or repr(got)
+        return peer.end() and got[2] == pattern(3) or repr(got)
     return act
 
 
@@ -311,6 +352,9 @@ def refused(port):
         return True
 
 
+STAYING = []
+
+
 def shutdown(target, size, more=b""):
     """The listener is closed while a response is still being sent."""
     def act(server):
@@ -324,6 +368,20 @@ def shutdown(target, size, more=b""):
         peer.drop()
         return closed and (status, body, ended) == (200, pattern(size), "closed") or f"{closed} {status} {len(body or b'')} {ended}"
     return act
+
+
+def held(server):
+    """Two responses are finished one after the other, and the first client does not close."""
+    STAYING.append(Raw(server))
+    STAYING[-1].send(request("GET", "/hold/1000"))
+    if not server.wait_for("GET /hold/1000 fields=1"):
+        return "not held"
+    peer = Raw(server)
+    peer.send(request("GET", "/shutdown/1000"))
+    got = [link.response() for link in (STAYING[-1], peer)]
+    ended = peer.rest()
+    peer.drop()
+    return [reply and reply[2] for reply in got] == [pattern(1000)] * 2 and ended == "closed" or f"{got} {ended}"
 
 
 def abandoned(server):
@@ -367,6 +425,91 @@ def kept_lines(*steps):
 
 
 GET = request("GET", "/bytes/3")
+CLOSE = ["Connection: x, Close"]
+
+
+def ends(label, data, *steps):
+    """The request ends the connection, so the GET that follows it is not answered."""
+    return raw(label, answers(data + GET, "closed", 200), ["accepted", *steps, "closed", "done"])
+
+
+def refuses(label, data, status, *steps):
+    """The server answers with `status` and closes, so the GET that follows is not answered."""
+    return raw(label, answers(data + GET, "closed", status), ["accepted", *steps, "done"])
+
+
+def with_hosts(*values):
+    return ("\r\n".join(["GET /bytes/3 HTTP/1.1", *(f"Host: {value}" for value in values)]) + "\r\n\r\n").encode()
+
+
+HOSTS = ("", ":", "peer.test:443", "PEER%2dtest:", "[::1]", "[2001:db8::1]:8443", "[::ffff:192.0.2.1]:65535")
+NOT_HOSTS = {"space": "peer test", "slash": "peer.test/", "user": "a@peer.test", "port": "peer.test:65536", "zone": "[fe80::1%25eth0]",
+             "groups": "[1:2:3:4:5:6:7:8:9]", "bracket": "[::1", "number": "[::1.2.3.4294967295]", "zero": "[::01.2.3.4]", "octets": "peer\u20ac.test"}
+
+
+def valid_hosts(peer):
+    peer.send(b"".join(with_hosts(value) for value in HOSTS))
+    got = [peer.response() for _ in HOSTS]
+    return all(reply and reply[2] == pattern(3) for reply in got) and peer.end() or repr(got)
+
+
+def refused_upload(peer):
+    """The answer reaches a client that is still sending."""
+    peer.send(request("POST", "/echo", fields=["Content-Length: 3", "Content-Length: 4"]))
+    peer.send(bytes(700000), 16000)
+    got, ended = peer.response(), peer.rest()
+    peer.drop()
+    return got is not None and (got[0], ended) == (400, "closed") or f"{got} {ended}"
+
+
+def stays(server):
+    """A refused client that does not close."""
+    STAYING.append(Raw(server))
+    STAYING[-1].send(with_hosts())
+    got = STAYING[-1].response()
+    return got is not None and got[0] == 400 or repr(got)
+
+
+EXPECT = ["Expect: x, 100-Continue"]
+
+
+def continues(peer):
+    """Content follows only after the server has asked for it. Without content, or when it comes at once, the server does not ask."""
+    seen = []
+    for head, content in ((request("POST", "/echo", fields=[*EXPECT, "Content-Length: 3"]), b"abc"),
+                          (request("POST", "/echo", fields=[*EXPECT, "Transfer-Encoding: chunked"]), b"3\r\nabc\r\n0\r\n\r\n")):
+        peer.send(head)
+        interim = peer.response(bodiless=True)
+        if interim is None:
+            return f"{seen} no interim response"
+        peer.send(content)
+        final = peer.response()
+        seen += [interim[0], final[0], final[2]]
+    for whole in (request("POST", "/echo", b"abc", EXPECT), request("GET", "/bytes/3", fields=EXPECT)):
+        peer.send(whole)
+        final = peer.response()
+        seen += [final[0], final[2]]
+    return seen == [100, 200, b"abc"] * 2 + [200, b"abc", 200, pattern(3)] and peer.end() or repr(seen)
+
+
+def old_expectation(peer):
+    """HTTP/1.0 knows no interim response."""
+    peer.send(b"POST /echo HTTP/1.0\r\nExpect: 100-continue\r\nContent-Length: 3\r\n\r\n")
+    peer.secure.settimeout(0.5)
+    try:
+        return repr(peer.secure.recv(100))
+    except TimeoutError:
+        peer.secure.settimeout(20)
+    peer.send(b"abc")
+    return peer.response()[2] == b"abc" and peer.rest() == "closed"
+
+
+def old_keep_alive(peer):
+    peer.send(b"GET /bytes/3 HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n" + GET)
+    got = [peer.response() for _ in range(2)]
+    return [body for _, _, body in got] == [pattern(3)] * 2 and got[0][1]["connection"] == "keep-alive" and peer.end() or repr(got)
+
+
 cases = [
     case("python keep-alive", python_keep_alive, lambda lines: lines[-2:] == ["read-error=peer-closed", "done"] and lines.count("kept") == 5
          and lines.count("accepted") == 1 and lines.count("body=70000") == 2),
@@ -374,22 +517,56 @@ cases = [
     raw("fixed 15 MB", large("/bytes/15000000", 15000000), kept_lines(["GET /bytes/15000000 fields=1"])),
     raw("chunked 8 MiB", large("/chunks/8388608", 8 * MIB), kept_lines(["GET /chunks/8388608 fields=1"])),
     raw("early refusal", early, ["accepted", "POST /early fields=2", "closed", "done"]),
-    raw("body left unread", answers(request("POST", "/unread", b"abc"), "cut"), ["accepted", "POST /unread fields=2", "answer-error=body-not-complete", "done"]),
-    raw("wrong response length", answers(request("POST", "/wrong", b"abc"), "cut"), ["accepted", "POST /wrong fields=2", "body=3", "answer-error=body-length", "done"]),
+    raw("early refusal of endless content", endless, ["accepted", "POST /early fields=2", "closed", "done"]),
+    raw("body left unread", answers(request("POST", "/unread", b"abc"), "closed"), ["accepted", "POST /unread fields=2", "answer-error=body-not-complete", "done"]),
+    raw("wrong response length", answers(request("POST", "/wrong", b"abc"), "closed"), ["accepted", "POST /wrong fields=2", "body=3", "answer-error=body-length", "done"]),
+    raw("head of a longer response", head_only, kept_lines(["HEAD /wrong fields=1"], ["GET /bytes/3 fields=1"])),
     raw("aborted response", cut, ["accepted", "GET /cut fields=1", "closed", "done"]),
     raw("head cut by TCP", leaves(GET[:20], False), ["accepted", "read-error=truncated", "done"]),
     raw("head ended by close_notify", leaves(GET[:20], True), ["accepted", "read-error=peer-closed", "done"]),
     raw("no request, TCP end", leaves(b"", False), ["accepted", "read-error=peer-closed", "done"]),
     raw("body cut by TCP", leaves(request("POST", "/echo", b"abcdef")[:-3], False), ["accepted", "POST /echo fields=2", "answer-error=truncated", "done"]),
     raw("body ended by close_notify", leaves(request("POST", "/echo", b"abcdef")[:-3], True), ["accepted", "POST /echo fields=2", "answer-error=peer-closed", "done"]),
-    raw("oversized head", answers(request("GET", "/echo", fields=[f"X-{at}: {'a' * 200}" for at in range(12)]), "cut"), ["accepted", "read-error=http", "done"]),
-    raw("malformed head", answers(b"GET /echo\r\n\r\n", "cut"), ["accepted", "read-error=http", "done"]),
-    raw("two framings", answers(request("POST", "/echo", b"abc", ["Transfer-Encoding: chunked"]), "cut"), ["accepted", "POST /echo fields=3", "answer-error=http", "done"]),
-    raw("bad chunk", answers(request("POST", "/echo", fields=["Transfer-Encoding: chunked"]) + b"zz\r\n", "cut"), ["accepted", "POST /echo fields=2", "answer-error=http", "done"]),
-    raw("chunks for HTTP/1.0", answers(b"GET /chunks/5 HTTP/1.0\r\n\r\n", "cut"), ["accepted", "GET /chunks/5 fields=0", "answer-error=http", "done"]),
+    refuses("oversized head", request("GET", "/echo", fields=[f"X-{at}: {'a' * 200}" for at in range(12)]), 431, "read-error=http"),
+    refuses("long target", request("GET", "/" + "a" * 300), 414, "read-error=http"),
+    refuses("target above the head limit", request("GET", "/" + "a" * 3000), 414, "read-error=http"),
+    refuses("malformed head", b"GET /echo\r\n\r\n", 400, "read-error=http"),
+    refuses("no host", with_hosts(), 400, "read-error=http"), refuses("two hosts", with_hosts("peer.test", "peer.test"), 400, "read-error=http"),
+    refuses("two hosts in HTTP/1.0", with_hosts("peer.test", "peer.test").replace(b"HTTP/1.1", b"HTTP/1.0"), 400, "read-error=http"),
+    *[refuses(f"host with a wrong {name}", with_hosts(value), 400, "read-error=http") for name, value in NOT_HOSTS.items()],
+    raw("valid hosts", valid_hosts, kept_lines(*[["GET /bytes/3 fields=1"]] * len(HOSTS))),
+    refuses("two framings", request("POST", "/echo", b"abc", ["Transfer-Encoding: chunked"]), 400, "read-error=http"),
+    refuses("invalid length", request("POST", "/echo", fields=["Content-Length: 3x"]), 400, "read-error=http"),
+    refuses("other transfer coding", request("POST", "/echo", fields=["Transfer-Encoding: chunked, gzip"]), 400, "read-error=http"),
+    refuses("length above every limit", request("POST", "/echo", fields=["Content-Length: 4000000000"]), 413, "read-error=http"),
+    refuses("length above the policy", request("POST", "/echo", fields=["Content-Length: 30000000"]), 413, "POST /echo fields=2", "answer-error=http"),
+    refuses("chunk above the policy", request("POST", "/echo", fields=["Transfer-Encoding: chunked"]) + b"1c9c380\r\n", 413, "POST /echo fields=2", "answer-error=http"),
+    refuses("bad chunk", request("POST", "/echo", fields=["Transfer-Encoding: chunked"]) + b"zz\r\n", 400, "POST /echo fields=2", "answer-error=http"),
+    refuses("trailers above the policy", request("POST", "/echo", fields=["Transfer-Encoding: chunked"]) + b"0\r\n" + b"A: b\r\n" * 5 + b"\r\n", 431,
+            "POST /echo fields=2", "answer-error=http"),
+    raw("refusal during an upload", refused_upload, ["accepted", "read-error=http", "done"]),
+    case("refused client that stays", next_client(stays), ["accepted", "read-error=http", *NEXT], connections=2, wait=1500),
+    raw("100 Continue", continues, kept_lines(*[["POST /echo fields=3", "body=3"]] * 3, ["GET /bytes/3 fields=2"]), wait=3000),
+    raw("no 100 Continue for HTTP/1.0", old_expectation, ["accepted", "POST /echo fields=2", "body=3", "closed", "done"]),
+    raw("no 100 Continue before a refusal", answers(request("POST", "/early", fields=[*EXPECT, "Content-Length: 3"]), "closed", 413),
+        ["accepted", "POST /early fields=3", "closed", "done"]),
+    raw("chunks for HTTP/1.0", answers(b"GET /chunks/5 HTTP/1.0\r\n\r\n", "closed"), ["accepted", "GET /chunks/5 fields=0", "answer-error=http", "done"]),
+    raw("cancelled body read", answers(request("POST", "/cancel-body", b"abc"), "closed"), ["accepted", "POST /cancel-body fields=2", "answer-error=cancelled", "done"]),
+    raw("cancelled read of a buffered request", answers(request("GET", "/cancel-next") + GET, "closed", 200), ["accepted", "GET /cancel-next fields=1", "kept", "read-error=cancelled", "done"]),
+    ends("close option", request("GET", "/bytes/3", fields=CLOSE), "GET /bytes/3 fields=2"),
+    ends("close option and chunks", request("GET", "/chunks/3", fields=CLOSE), "GET /chunks/3 fields=2"),
+    ends("HTTP/1.0", b"GET /bytes/3 HTTP/1.0\r\n\r\n", "GET /bytes/3 fields=0"),
+    ends("HTTP/1.0 with a transfer coding", b"POST /echo HTTP/1.0\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+         "POST /echo fields=2", "body=3"),
+    raw("HTTP/1.0 keep-alive", old_keep_alive, kept_lines(["GET /bytes/3 fields=1"], ["GET /bytes/3 fields=1"])),
+    raw("content for HEAD", answers(request("HEAD", "/foreign/0") + GET, "closed"), ["accepted", "HEAD /foreign/0 fields=1", "answer-error=http", "done"]),
+    raw("a length without content", answers(request("GET", "/foreign/1") + GET, "closed"), ["accepted", "GET /foreign/1 fields=1", "answer-error=body-length", "done"]),
+    raw("interim response as the answer", answers(request("GET", "/foreign/2") + GET, "closed"), ["accepted", "GET /foreign/2 fields=1", "answer-error=http", "done"]),
+    raw("CONNECT", answers(request("CONNECT", "peer.test:443") + GET, "closed"), ["accepted", "CONNECT peer.test:443 fields=1", "answer-error=tunnel", "done"]),
+    raw("content for CONNECT", answers(request("CONNECT", "peer.test:444") + GET, "closed"), ["accepted", "CONNECT peer.test:444 fields=1", "answer-error=tunnel", "done"]),
     raw("slow head", slow_head, ["accepted", "read-error=timed-out", "done"], wait=1500),
     raw("client that never reads", slow_reader, ["accepted", "GET /bytes/15000000 fields=1", "answer-error=timed-out", "done"], wait=1500),
-    raw("client resets", leaves(request("GET", "/bytes/15000000"), False, True), lambda lines: lines[-2:] == ["answer-error=tls", "done"]),
+    raw("client resets", resets, ["accepted", "GET /bytes/15000000 fields=1", "answer-error=tls", "done"]),
     case("only h2", next_client(without_http("h2")), ["arrive-error=local 120", *NEXT], connections=2),
     case("no alpn", next_client(without_http()), ["arrive-error=local 120", *NEXT], connections=2),
     case("plain HTTP", next_client(cleartext), ["arrive-error=local 10", *NEXT], connections=2),
@@ -399,6 +576,8 @@ cases = [
     case("shutdown finishes the response", shutdown("/shutdown/9000000", 9000000), ["accepted", "GET /shutdown/9000000 fields=1", "shutdown", "drained", "done"]),
     case("shutdown finishes the chunks", shutdown("/shutdown-chunks/9000000", 9000000), ["accepted", "GET /shutdown-chunks/9000000 fields=1", "shutdown", "drained", "done"]),
     case("shutdown drops a pipelined request", shutdown("/shutdown/3000000", 3000000, GET * 20), ["accepted", "GET /shutdown/3000000 fields=1", "shutdown", "drained", "done"]),
+    case("shutdown with a client that stays", held, ["accepted", "GET /hold/1000 fields=1", "accepted", "GET /shutdown/1000 fields=1",
+                                                     "shutdown", "drained", "drained", "done"], connections=2, drain=3000),
     case("shutdown deadline", abandoned, ["accepted", "GET /shutdown/15000000 fields=1", "shutdown", "drain-error=timed-out", "done"], drain=1000),
     case("absent alpn allowed", next_client(lambda server: True), NEXT, alpn=1),
 ]

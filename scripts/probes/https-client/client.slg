@@ -13,7 +13,9 @@ import std.time as time
 import sys.file
 
 # One pooled client run, configured by 32-bit integers in case.bin and by
-# root.der in the working directory. run.py supplies the servers.
+# root.der in the working directory. With `foreign` set, a second Pool that
+# trusts only other.der receives the first connection and sends the second
+# request. run.py supplies the servers.
 
 report label: Text, error: secure.Error -> Unit uses Console {
     error -> when {
@@ -93,8 +95,22 @@ target index: Int -> Text => index -> when {
     == 9 { "/cut-body" }
     == 10 { "/long-head" }
     == 11 { "/extra" }
-    == 12 { "/early-hints" }
-    else { "/cut-until-close" }
+    == 12 { "/interim" }
+    == 13 { "/cut-until-close" }
+    == 14 { "/split" }
+    == 15 { "/many-interim" }
+    == 16 { "/too-many-interim" }
+    == 17 { "/switch" }
+    == 18 { "/two-lengths" }
+    == 19 { "/bad-chunk" }
+    == 20 { "/continue" }
+    == 21 { "/refuse" }
+    == 22 { "/refuse-deaf" }
+    == 23 { "/refuse-late" }
+    == 24 { "/refuse-parts" }
+    == 25 { "/refuse-cut" }
+    == 26 { "/warn" }
+    else { "/early" }
 }
 
 pattern index: Int -> UInt8 => UInt8((index * 7 + index / 251) % 256)
@@ -114,6 +130,11 @@ struct Case {
     cancelFrom: Int
     readBytes: Int
     group: Int
+    # Offers the content with Expect: 100-continue.
+    expects: Int
+    # The control for the body: 1 is cancelled and 2 has expired.
+    bodyControl: Int
+    foreign: Int
 }
 
 makeHead value: ref Case -> Option<request.RequestHead> {
@@ -135,15 +156,29 @@ makeHead value: ref Case -> Option<request.RequestHead> {
         -> when {
             Err(_) { Option<request.RequestHead>.None -> return }
             Ok(writer) { writer }
-        } => writer
-    writer -> finish -> when {
+        } => writer!
+    value.expects == 1 -> if { writer! -> field("Expect", "100-continue") => ignored }
+    writer! -> finish -> when {
         Err(_) { Option<request.RequestHead>.None }
         Ok(head) { Option<request.RequestHead>.Some(head) }
     }
 }
 
-readBody response: move secure.Response, readBytes: Int, control: client.IoControl -> Option<secure.ResponseOutcome> uses Network, Clock, Console {
+showField response: ref secure.Response, index: Int -> Unit uses Console {
+    response -> fieldValue(index) -> when {
+        Ok(value) { "fold=[$value]" -> println }
+        Err(_) { "fold is not text" -> println }
+    }
+}
+
+readBody response: move secure.Response, control: client.IoControl -> Option<secure.ResponseOutcome> uses Network, Clock, Console {
     response -> status => status
+    response -> fieldCount => fields
+    0 => field!
+    field! < fields -> while {
+        response -> fieldNameIs(field!, "X-Fold") -> if { showField(response, field!) }
+        field! + 1 => field!
+    }
     response -> openBody -> when {
         Err(error) {
             report("open-error", error)
@@ -160,6 +195,10 @@ readBody response: move secure.Response, readBytes: Int, control: client.IoContr
             Err(error) {
                 "partial=$(total!) same=$(same!)" -> println
                 report("body-error", error)
+                reader! -> finish -> when {
+                    Err(incomplete) { report("finish-error", incomplete) }
+                    Ok(_) { "finished" -> println }
+                }
                 Option<secure.ResponseOutcome>.None -> return
             }
             Ok(progress) { progress.complete => complete! }
@@ -181,8 +220,8 @@ readBody response: move secure.Response, readBytes: Int, control: client.IoContr
     }
 }
 
-controlFor value: ref Case, cancelled: Bool -> Option<client.IoControl> uses Clock {
-    time.milliseconds(Long(value.waitMillis)) -> when {
+controlFor waitMillis: Int, cancelled: Bool -> Option<client.IoControl> uses Clock {
+    time.milliseconds(Long(waitMillis)) -> when {
         Ok(delay) { time.monotonicClock() -> deadlineAfter(delay) }
         Err(error) { Result<time.Deadline, time.Error>.Err(error) }
     } -> when {
@@ -213,19 +252,20 @@ pause millis: Int -> Unit uses Network {
     }
 }
 
-one pool: mut secure.Pool, value: ref Case, cancelled: Bool -> Unit uses Network, Random, Clock, Console {
+# Sends one request and returns the outcome of its finished response.
+one pool: mut secure.Pool, value: ref Case, cancelled: Bool -> Option<secure.ResponseOutcome> uses Network, Random, Clock, Console {
     makeHead(value) -> when {
         Some(head) { head }
         None {
             "setup-error=head" -> println
-            return
+            Option<secure.ResponseOutcome>.None -> return
         }
     } => head
-    controlFor(value, cancelled) -> when {
+    controlFor(value.waitMillis, cancelled) -> when {
         Some(control) { control }
         None {
             "setup-error=deadline" -> println
-            return
+            Option<secure.ResponseOutcome>.None -> return
         }
     } => control
     [UInt8; ~] => content!
@@ -238,20 +278,34 @@ one pool: mut secure.Pool, value: ref Case, cancelled: Bool -> Unit uses Network
     pool -> send(endpoint, name(value.host), 1_800_000_000, head, content!, control) -> when {
         Err(error) {
             report("send-error", error)
-            return
+            Option<secure.ResponseOutcome>.None -> return
         }
         Ok(exchange) { exchange }
     } => exchange
     exchange -> receive(control) -> when {
         Err(error) {
             report("receive-error", error)
-            return
+            Option<secure.ResponseOutcome>.None -> return
         }
         Ok(response) { response }
     } => response
-    readBody(response, value.readBytes, control) -> when {
-        Some(outcome) {
-            pool -> retain(outcome) => kept
+    value.bodyControl == 0 -> if { readBody(response, control) -> return }
+    # The body has arrived with the head when this control is used.
+    controlFor(1, value.bodyControl == 1) -> when {
+        Some(control) { control }
+        None {
+            "setup-error=deadline" -> println
+            Option<secure.ResponseOutcome>.None -> return
+        }
+    } => spent
+    pause(100)
+    readBody(response, spent)
+}
+
+keep pool: mut secure.Pool, outcome: move Option<secure.ResponseOutcome> -> Unit uses Network, Console {
+    outcome -> when {
+        Some(finished) {
+            pool -> retain(finished) => kept
             pool -> idleCount => idle
             "kept=$kept idle=$idle" -> println
         }
@@ -259,14 +313,14 @@ one pool: mut secure.Pool, value: ref Case, cancelled: Bool -> Unit uses Network
     }
 }
 
-openPool value: ref Case -> Option<secure.Pool> uses File {
-    load("root.der", 8_192) => bytes
+openPool value: ref Case, root: Text -> Option<secure.Pool> uses File {
+    load(root, 8_192) => bytes
     bytes -> x509.decode -> when {
         Ok(certificate) { certificate }
         Err(_) { Option<secure.Pool>.None -> return }
-    } => root
+    } => anchor
     x509.trustStore() => trust!
-    trust! -> add(root)
+    trust! -> add(anchor)
     http.limits(2_048, 256, 32, 64, 1_024) -> when {
         Ok(limits) => limits -> http.parser -> when {
             Ok(parser) { parser }
@@ -301,9 +355,35 @@ openPool value: ref Case -> Option<secure.Pool> uses File {
     }
 }
 
+run value: ref Case, active: mut secure.Pool -> Unit uses Network, Random, Clock, Console {
+    0 => index!
+    index! < value.count -> while {
+        one(active, value, index! >= value.cancelFrom) => outcome
+        keep(active, outcome)
+        value.pauseMillis > 0 -> if { pause(value.pauseMillis) }
+        index! + 1 => index!
+    }
+}
+
+# Hands the connection of the first Pool to the second one.
+exchangePools value: ref Case, active: mut secure.Pool -> Unit uses Network, Random, Clock, Console, File {
+    openPool(value, "other.der") -> when {
+        Some(pool) { pool }
+        None {
+            "setup-error=other-pool" -> println
+            return
+        }
+    } => other!
+    one(active, value, false) => first
+    keep(other!, first)
+    one(other!, value, false) => second
+    keep(other!, second)
+    other! -> close
+}
+
 main {
     load("case.bin", 128) => bytes
-    (bytes -> len) == 56 -> if {
+    (bytes -> len) == 68 -> if {
         Case {
             port: bytes -> integer(0)
             policy: bytes -> integer(1)
@@ -319,16 +399,14 @@ main {
             cancelFrom: bytes -> integer(11)
             readBytes: bytes -> integer(12)
             group: bytes -> integer(13)
+            expects: bytes -> integer(14)
+            bodyControl: bytes -> integer(15)
+            foreign: bytes -> integer(16)
         } => value
-        openPool(value) -> when {
+        openPool(value, "root.der") -> when {
             Some(pool) {
                 pool => active!
-                0 => index!
-                index! < value.count -> while {
-                    one(active!, value, index! >= value.cancelFrom)
-                    value.pauseMillis > 0 -> if { pause(value.pauseMillis) }
-                    index! + 1 => index!
-                }
+                value.foreign == 1 -> if { exchangePools(value, active!) } else { run(value, active!) }
                 active! -> idleCount => idle
                 "end idle=$idle" -> println
                 active! -> close

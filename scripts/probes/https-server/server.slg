@@ -47,8 +47,12 @@ enum Route {
     Wrong
     Close
     Stop
+    CancelBody
+    CancelNext
+    Foreign(Int)
     Bytes(Int)
     Chunks(Int)
+    Hold(Int)
     Shutdown(Int)
     ShutdownChunks(Int)
 }
@@ -68,6 +72,7 @@ struct LateChunks {
 enum Step {
     Done(secure.ResponseOutcome)
     Stop
+    Hold(LateResponse)
     Shutdown(LateResponse)
     ShutdownChunks(LateChunks)
 }
@@ -75,6 +80,7 @@ enum Step {
 enum Next {
     More
     Stop
+    Hold(LateResponse)
     Shutdown(LateResponse)
     ShutdownChunks(LateChunks)
 }
@@ -189,6 +195,7 @@ loadIdentity kind: Int -> Result<server.Identity, Text> uses File {
             ChainTooLong { Result<server.Identity, Text>.Err("chain-too-long") }
             InvalidCertificate { Result<server.Identity, Text>.Err("invalid-certificate") }
             KeyMismatch { Result<server.Identity, Text>.Err("key-mismatch") }
+            NotForServers { Result<server.Identity, Text>.Err("not-for-servers") }
         }
     }
 }
@@ -207,6 +214,13 @@ filled start: Int, count: Int -> [UInt8; ~] {
 }
 
 impl Settings {
+    # The same settings with a control that is cancelled from the start.
+    cancelling: self -> Settings {
+        self => copy!
+        true => copy!.cancelled
+        copy!
+    }
+
     deadline: self, millis: Int -> Result<time.Deadline, secure.Error> uses Clock {
         time.milliseconds(Long(millis)) -> when {
             Ok(delay) { time.monotonicClock() -> deadlineAfter(delay) }
@@ -273,7 +287,17 @@ readBody request: move secure.Request, settings: Settings, content: mut [UInt8; 
     true => reading!
     reading! -> while {
         settings -> control? => control
-        reader! -> readInto(content, control)? => progress
+        reader! -> readInto(content, control) -> when {
+            Ok(value) { value }
+            Err(error) {
+                # A cancelled call leaves the connection to its owner.
+                settings.cancelled -> if {
+                    reader! -> close
+                    Result<secure.Request, secure.Error>.Err(error) -> return
+                }
+                Result<secure.Request, secure.Error>.Err(error) -> return
+            }
+        } => progress
         progress.complete -> if { false => reading! }
     }
     reader! -> finish
@@ -313,10 +337,18 @@ route target: Text -> Route {
     target == "/wrong" -> if { Route.Wrong -> return }
     target == "/close" -> if { Route.Close -> return }
     target == "/stop" -> if { Route.Stop -> return }
+    target == "/cancel-body" -> if { Route.CancelBody -> return }
+    target == "/cancel-next" -> if { Route.CancelNext -> return }
+    # CONNECT names a host and a port.
+    target == "peer.test:444" -> if { Route.Foreign(0) -> return }
+    numberAfter(target, "/foreign/") => foreign
+    foreign >= 0 -> if { Route.Foreign(foreign) -> return }
     numberAfter(target, "/bytes/") => bytes
     bytes >= 0 -> if { Route.Bytes(bytes) -> return }
     numberAfter(target, "/chunks/") => chunks
     chunks >= 0 -> if { Route.Chunks(chunks) -> return }
+    numberAfter(target, "/hold/") => held
+    held >= 0 -> if { Route.Hold(held) -> return }
     numberAfter(target, "/shutdown/") => late
     late >= 0 -> if { Route.Shutdown(late) -> return }
     numberAfter(target, "/shutdown-chunks/") => lateChunks
@@ -355,6 +387,33 @@ whole settings: Settings, request: move secure.Request, status: Int, content: re
     outcome -> done
 }
 
+# Answers with a head that was built for another request: for GET, for HEAD, or
+# as an interim response.
+answerForeign settings: Settings, request: move secure.Request, kind: Int -> Result<Step, secure.Error> uses Network, Clock {
+    kind -> when {
+        == 0 { settings -> head("GET", http.Version.Http11, 200, 5, false) }
+        == 1 { settings -> head("HEAD", http.Version.Http11, 200, 5, false) }
+        else { settings -> head("GET", http.Version.Http11, 100, 0, false) }
+    } -> when {
+        Some(value) { value }
+        None { Result<Step, secure.Error>.Err(headFailed()) -> return }
+    } => head
+    kind > 1 -> if { 0 } else { 5 } => size
+    filled(0, size) => content
+    settings -> control? => control
+    request -> respond(head, content, control) => outcome
+    outcome -> done
+}
+
+# Sends the head and the first 50 bytes.
+startLate settings: Settings, request: move secure.Request, size: Int -> Result<LateResponse, secure.Error> uses Network, Clock {
+    responseHead(settings, request, 200, size, false)? => head
+    settings -> control? => control
+    request -> beginResponse(head, control)? => sender!
+    sendFixed(sender!, 0, 50, settings)?
+    Result<LateResponse, secure.Error>.Ok(LateResponse { sender: sender!, size: size })
+}
+
 answer request: move secure.Request, settings: Settings -> Result<Step, secure.Error> uses Network, Clock, Console {
     request -> methodText => method
     request -> targetText => target
@@ -368,12 +427,17 @@ answer request: move secure.Request, settings: Settings -> Result<Step, secure.E
         Unread { whole(settings, request, 200, content!, 0, false) -> return }
         else {}
     }
-    request -> readBody(settings, content!)? => complete
+    chosen -> when {
+        CancelBody { settings -> cancelling }
+        else { settings }
+    } => reading
+    request -> readBody(reading, content!)? => complete
     content! -> len => received
     received > 0 -> if { say("body=$received") }
     chosen -> when {
         Wrong { whole(settings, complete, 200, content!, received + 1, false) }
         Close { whole(settings, complete, 200, content!, received, true) }
+        Foreign(kind) { answerForeign(settings, complete, kind) }
         Stop {
             whole(settings, complete, 200, content!, received, true)? => ignored
             Result<Step, secure.Error>.Ok(Step.Stop)
@@ -402,12 +466,13 @@ answer request: move secure.Request, settings: Settings -> Result<Step, secure.E
             sender! -> finish(ending) => outcome
             outcome -> done
         }
+        Hold(size) {
+            startLate(settings, complete, size)? => late
+            Result<Step, secure.Error>.Ok(Step.Hold(late))
+        }
         Shutdown(size) {
-            responseHead(settings, complete, 200, size, false)? => head
-            settings -> control? => control
-            complete -> beginResponse(head, control)? => sender!
-            sendFixed(sender!, 0, 50, settings)?
-            Result<Step, secure.Error>.Ok(Step.Shutdown(LateResponse { sender: sender!, size: size }))
+            startLate(settings, complete, size)? => late
+            Result<Step, secure.Error>.Ok(Step.Shutdown(late))
         }
         ShutdownChunks(size) {
             startChunks(settings, complete, size)? => sender!
@@ -425,17 +490,22 @@ readNext connection: move secure.Connection, settings: Settings -> Result<secure
 
 # Answers requests until the connection ends.
 serve connection: move secure.Connection, settings: Settings -> Next uses Network, Clock, Console {
+    settings => waiting!
     [secure.Connection; ~] => open!
     open! -> push(connection)
     (open! -> len) > 0 -> while {
         open! -> take(0) => current
-        readNext(current, settings) -> when {
+        readNext(current, waiting!) -> when {
             Ok(value) { value }
             Err(error) {
                 report("read-error", error)
                 Next.More -> return
             }
         } => request
+        request -> targetText -> route -> when {
+            CancelNext { true => waiting!.cancelled }
+            else {}
+        }
         answer(request, settings) -> when {
             Ok(value) { value }
             Err(error) {
@@ -452,6 +522,7 @@ serve connection: move secure.Connection, settings: Settings -> Next uses Networ
                 }
             }
             Stop { Next.Stop -> return }
+            Hold(late) { Next.Hold(late) -> return }
             Shutdown(late) { Next.Shutdown(late) -> return }
             ShutdownChunks(late) { Next.ShutdownChunks(late) -> return }
         }
@@ -475,6 +546,7 @@ drained outcome: Result<Unit, secure.Error> -> Unit uses Console {
 
 run value: Case, settings: Settings, service: move secure.Server -> Result<Unit, secure.Error> uses Network, Random, Clock, Console {
     0 => served!
+    [LateResponse; ~] => held!
     served! < value.connections -> while {
         served! + 1 => served!
         arrive(service, settings) -> when {
@@ -487,13 +559,18 @@ run value: Case, settings: Settings, service: move secure.Server -> Result<Unit,
                         service -> close
                         Result<Unit, secure.Error>.Ok -> return
                     }
+                    Hold(late) { held! -> push(late) }
                     Shutdown(late) {
                         settings -> deadline(settings.drainMillis)? => cutoff
                         service -> shutdown(cutoff) => drain
                         say("shutdown")
-                        filled(50, late.size - 50) => tail
-                        late.sender => sender
-                        drain -> finish(sender, tail) -> drained
+                        held! -> push(late)
+                        (held! -> len) > 0 -> while {
+                            held! -> take(0) => next
+                            filled(50, next.size - 50) => tail
+                            next.sender => sender
+                            drain -> finish(sender, tail) -> drained
+                        }
                         Result<Unit, secure.Error>.Ok -> return
                     }
                     ShutdownChunks(late) {

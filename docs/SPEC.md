@@ -3862,12 +3862,18 @@ invent timeout and cancellation policy. Those remain explicit higher layers.
 A field value or reason phrase may hold octets that are not text. `fieldValue`
 and `reasonText` return `Result<Text, Error>`: a value that is not UTF-8 is an
 error at its first such octet, and `fieldValueBytes` returns the octets of any
-value. `fieldValueHasToken` ignores empty list elements.
+value. `fieldValueHasToken` ignores empty list elements. `allowsPersistence`
+tells whether the connection may stay open after the message: a `close` option
+ends it, and HTTP/1.0 needs a `keep-alive` option and no `Transfer-Encoding`.
+`RequestHead.expectsContinue` tells whether the client may wait for a 100
+(Continue) response before it sends the content.
 `parseRequestBytesRange(bytes, start, length)` parses a range in place; the
 positions in the head and in an error count from the start of `bytes`.
-A client that receives `ObsoleteLineFolding` calls `unfoldLines(bytes, offset)`,
-which replaces the folding in the buffered head by spaces, and parses again. It
-returns `false` when the folded line continues no field.
+A client that receives `ObsoleteLineFolding` calls `head! -> http.unfoldLines(offset)`
+on the buffered octets, which replaces the folding by spaces, and parses again. It
+returns `false` when the folded line continues no field or `offset` is not inside
+the head. A line feed without a carriage return stays, so parsing the head again
+refuses it.
 
 `std.net.http.response` provides the matching pure, bounded HTTP/1.x response-
 head writer. `ResponseLimits.policy` fixes the complete head, field count,
@@ -3877,13 +3883,17 @@ length, and connection mode before creating a mutable `ResponseWriter`.
 `ResponseWriter.field` preserves ordered duplicates but rejects invalid token
 names, invalid values, and caller-supplied `Content-Length`,
 `Transfer-Encoding`, `Connection`, or `Trailer`; framing fields have one owner.
+An `Upgrade` field gets the `upgrade` option that it needs in a `Connection` field
+of its own, which counts as one more field.
 Consuming `finish` appends the bounded automatic framing and yields a
 `ResponseHead`. Its head byte buffer transfers through consuming `intoBytes`
 without copying, while the body remains in caller-owned storage. HEAD and 304
 suppress body transmission while retaining representation length;
 informational and 204 responses omit Content-Length, and successful CONNECT is
-a tunnel. This layer does not send bytes or own a socket, timeout, server loop,
-content decoder, TLS session, QUIC connection, or protocol upgrade.
+a tunnel. Method names are case-sensitive in every HTTP module, so `head` is an
+unknown method whose response has a body. This layer does not send bytes or own a
+socket, timeout, server loop, content decoder, TLS session, QUIC connection, or
+protocol upgrade.
 
 `ResponsePolicy.chunkedResponse` builds an HTTP/1.1 `ChunkedWriter` for a
 response with a permitted body. It rejects HEAD, CONNECT, HTTP/1.0, 1xx,
@@ -3898,14 +3908,22 @@ or asterisk form. `RequestPolicy.request` validates the method-dependent form,
 version, authority, explicit body length, connection mode, and independent
 head limits before returning a mutable `RequestWriter`. Ordered application
 fields are appended with `field`; Host, Content-Length, Transfer-Encoding,
-Connection, and Trailer remain reserved to the framing owner. Consuming
-`finish` emits exactly one Host, the required Content-Length and connection
-field, and yields a `RequestHead` whose existing bytes transfer without a
-copy. CONNECT requires authority-form with an explicit port, asterisk-form is
-OPTIONS-only, and fragments, user-info, controls, whitespace, and invalid
-schemes are rejected. The body remains caller-owned. This layer performs no
-network, DNS, TLS, redirect, decompression, timeout, cancellation, or protocol
-downgrade work.
+Connection, and Trailer remain reserved to the framing owner. TE and Upgrade are
+reserved too because each needs an option in Connection, and so is Expect in a
+request without content. Exactly one Host follows the request line, before the
+application fields. Consuming `finish` emits the required Content-Length and
+connection field, and yields a `RequestHead` whose existing bytes transfer without
+a copy. POST, PUT, and PATCH without content state a Content-Length of 0; other
+methods without content send no such field. TRACE and CONNECT never have content,
+so a body length for them is an `InvalidContentLength` error.
+
+CONNECT requires authority-form with an explicit port, asterisk-form is
+OPTIONS-only, and fragments, user-info, controls, whitespace, targets that are
+not ASCII, and invalid schemes are rejected. The host of an authority is a
+registered name or IPv4 address in the characters of RFC 3986, or an IPv6 address
+without a zone in square brackets. The body remains caller-owned. This layer
+performs no network, DNS, TLS, redirect, decompression, timeout, cancellation, or
+protocol downgrade work.
 
 `std.net.quic.initial_engine` integrates the v1/v2 long-header parser, Initial key
 derivation, header protection, AEAD, packet-number restoration, CRYPTO frame,
@@ -4647,16 +4665,54 @@ before the next pipelined message. Consuming
 `finish` completes close-delimited response bodies and rejects incomplete
 fixed-length or chunked bodies. Preserve RFC precedence: reject simultaneous
 Transfer-Encoding and Content-Length, reject duplicate Content-Length under
-the strict security policy, require final `chunked` for framed requests, give
-HEAD/1xx/204/304 no body, and expose successful CONNECT as a tunnel. The
-decoder validates chunk CRLF and trailers incrementally without retaining the
-complete encoded input. It still performs no socket I/O, content decoding,
-client pooling, server orchestration, timeout, redirect, retry, or cancellation.
+the strict security policy, give HEAD/1xx/204/304 no body, and expose successful
+CONNECT as a tunnel. The decoder validates chunk CRLF and trailers incrementally
+without retaining the complete encoded input. It still performs no socket I/O,
+content decoding, client pooling, server orchestration, timeout, redirect, retry,
+or cancellation.
+
+`chunked` is the only transfer coding that the decoder removes. The
+Transfer-Encoding fields of a request or response together must name it exactly
+once and without a parameter; empty list elements are ignored. Any other coding,
+or none, is an `InvalidTransferEncoding` error, so content never reaches the
+caller still encoded. Chunk extensions follow the RFC 9112 grammar, with optional
+whitespace around `;` and `=`, and have no effect. A trailer line that begins with
+whitespace continues the field before it. After a decoding error, every later
+`write` and `completion` returns the same error. A range that is not inside the
+input is refused without an effect on the decoder.
+
 `BodyDecoder.completion()` performs the same terminal-framing check without
 consuming the decoder. Use it only when an affine aggregate such as
 `RequestBody` must validate one projected field and then move the complete
 aggregate exactly once; ordinary standalone decoder callers should keep using
 consuming `finish()`.
+
+## HTTP/1.x Server Requests
+
+`Connection.readRequest` returns only requests with a well-formed head, a valid Host
+and content whose end is certain. For any other request it sends an answer without
+content, closes the connection and returns the reason as `Error.Http`. The answer is
+414 for a target above the head or start line limit, 431 for fields above a limit,
+413 for a length above 2_147_483_647, and 400 for everything else: a malformed head,
+content without a certain end, or a Host that `RequestHead.validateHost` refuses. An
+HTTP/1.1 request needs one Host field and an HTTP/1.0 request has at most one. Its
+host and port can be empty; user information, an IPv6 zone, a future IP version and a
+port above 65535 are refused. The target can be any visible ASCII: whether its form
+fits the method is for the handler to decide.
+
+`RequestBody.readInto` answers content that is malformed or exceeds a limit of the
+policy in the same way: with 413, with 431 for trailers, or with 400. That includes a
+declared length above the policy, which is an error of the first `readInto`. The
+connection can then only close, and `finish` returns the same error. A handler that
+wants to answer itself can ask `policy -> request(request.head)` before `openBody`.
+There is no answer after a transport error, for a client that leaves, or when earlier
+responses still fill the send buffer. These answers have no Date field, because the
+functions have no `Clock` effect; an application with a clock adds the field to its
+own responses.
+
+When the client may wait for a 100 (Continue) response and none of the content has
+arrived, `readInto` sends that response before it waits for the content. A handler
+that answers without `openBody` sends the final response instead.
 
 ## HTTP/1.x Server Response Streaming
 
@@ -4671,6 +4727,35 @@ returns a reusable connection only after a complete persistent message.
 `abort()` closes without sending any more bytes. The single-buffer
 `Request.respond` checks the payload length before it commits the head.
 
+The head must answer the actual request, whatever method it was built for. A 1xx
+head is an `InvalidStatus` error, because a final response would still be missing.
+A body for a HEAD request is `ResponseBodyNotAllowed`, and a 2xx head for CONNECT
+is `TunnelUnavailable`. A head that was built for HEAD and states a length is a
+`BodyLengthMismatch` for any other method, unless its status is 304. In each case
+nothing is sent and the connection closes.
+
+The request can end a connection that the response head would keep. When
+`request.head -> allowsPersistence` is not `Ok(true)`, the whole response is sent,
+the connection closes, and the outcome is `Closed`. A program that asks first can
+build the head with `ConnectionMode.Close` and so announce the close.
+
+After a complete response the connection closes in stages (RFC 9112 section 9.6),
+because a reset could take the end of the response with it. The server ends its own
+side, discards what still arrives, and waits for the client to close:
+
+- up to about one second after a refusal, when content of the request is missing, or
+  when more input arrives during the wait;
+- up to about a tenth of a second when the client has sent more than the request, or
+  when the request allows another one, which can already be on its way;
+- not at all when the client has announced the end.
+
+The server counts these times in waits of ten milliseconds. A coarse system timer
+makes each wait longer, so a second becomes about 1.6 seconds on Windows, and more on
+a busy computer.
+
+After 1 MiB of further input, or less in many small parts, the server closes at once.
+`abort`, `Connection.close` and every error of a response close at once too.
+
 `Server.close()` closes the listener. `Server.shutdown(deadline)` also stops
 accepting connections and returns a `Drain` with one monotonic cutoff.
 Shutdown is cooperative. Accepted connections are separately owned. Pass
@@ -4678,7 +4763,9 @@ each outstanding sender and its exact unsent suffix to `Drain.finish`.
 This consumes the sender, checks the clock and updates the socket timeout
 before bounded writes. It closes the connection even when the original
 head allowed reuse. A wrong clock, timeout, length mismatch or socket error
-is a `DrainError`. The API cannot revoke independent owners held elsewhere.
+is a `DrainError`. The client gets waits for about a tenth of the time that is left
+to close, so the other responses keep theirs. The API cannot revoke independent
+owners held elsewhere.
 It does not schedule concurrent responses.
 
 `Request.beginChunked(head, maxBodyBytes, maxChunks)` checks the actual
@@ -4697,26 +4784,118 @@ response trailers are outside this interface.
 
 `std.net.http.secure` sends HTTP/1.1 requests over TLS 1.3.
 `PoolOptions.open()` fixes the trust store, version policy, key-share group,
-parser and body limits of a `Pool`, so connections verified under different
-policies are never exchanged. The Pool offers exactly `http/1.1` in ALPN.
+parser and body limits of a `Pool`. A Pool keeps only connections that it opened
+itself, so a connection that was verified under another policy never carries its
+requests. The Pool offers exactly `http/1.1` in ALPN.
 `RequireHttp11` refuses a server that completes TLS without selecting a
 protocol, and `AllowAbsentAlpn` accepts it as HTTP/1.1. A server that offers only
-HTTP/2 fails the handshake. HTTP/2 and HTTP/3 are not spoken by this client, and
-no failure falls back to another version or to plain HTTP.
+HTTP/2 fails the handshake. `std.net.http.http2.client` and `std.net.http.http3.client`
+are the clients for HTTP/2 and HTTP/3. This Pool does not speak them, and no failure
+falls back to another version or to plain HTTP.
 `Pool.send(endpoint, host, unixSeconds, head, content, control)` takes a numeric
 endpoint; DNS, redirects and content decoding remain steps of the caller. `host`
 must equal the host of the request's authority, otherwise `HostMismatch` is
-returned before any network access. The certificate is verified for that host,
-and no request byte is sent before verification succeeds.
+returned before any network access. When a connection is opened, the certificate
+is verified for that host at `unixSeconds`, and no request byte is sent before
+verification succeeds. A connection that is already open was verified when it was
+opened. It is used without checking its certificates again, also when they have
+expired since.
 An idle connection is reused only for the same endpoint and the same authority,
-and only while `Stream.isIdle` holds. A failed request is never repeated,
-including one that failed on a reused connection.
+and only while `Stream.isIdle` holds. Data that arrives before the first request
+of a new connection is `UnexpectedResponseBytes`, and an end is `PeerClosed`; no
+byte of the request is sent then. A failed request is never repeated, including
+one that failed on a reused connection.
+While the client sends content, it looks for an answer (RFC 9112 section 9.5). A
+final response with a status of 300 or above that closes the connection means that
+the server does not want the content. The client then does not send the rest,
+`receive` returns this response, and the connection closes after it. After any
+other final response head the client sends the rest without looking again. It
+reads the rest of a response only when it has sent all content. A server that does
+not read on until then makes the call end with `TimedOut`. A server that refuses
+content should go on to read for a while, because the reset that follows an
+immediate close can take the answer with it.
 `Exchange.receive`, `Response.openBody` and `ResponseBody.readInto` follow the
-plain client, with one deadline for each call. A body that ends with the connection is
-complete only after close_notify; a cut connection is an error.
+plain client, also for interim responses and line folding, with one deadline for
+each call. A `control` that was cancelled or has expired before `readInto`
+delivers nothing, not even bytes that already arrived, and leaves the body as it
+was. Any other error of an exchange ends its connection. The client closes it with
+close_notify, unless the TLS stream has failed itself, and the call returns the
+original error. A body that ends with the connection is complete only after
+close_notify; a cut connection is an error.
 `ResponseBody.finish` requires the complete body and returns `Reusable` when both
 sides allow persistence. `Pool.retain` stores that connection, closing the
-oldest idle one above `maxIdle`. Informational responses are refused.
+oldest idle one above `maxIdle`. It closes a connection that another Pool opened
+and returns `false`.
+
+## HTTPS Server
+
+`std.net.http.secure_server` serves HTTP/1.1 over TLS 1.3 with the request and
+response states of `std.net.http.server`. `ServerOptions.listen()` fixes the
+listener, the request limits, the TLS identity and the ALPN policy. The server
+offers exactly `http/1.1`, so a client that offers only other protocols is
+refused during the handshake. The section HTTP/1.1 and HTTP/2 on One Port has a
+server for both.
+`Server.accept(control)` waits for one TCP connection and returns a `Pending`.
+`Server.handshake(pending, control)` runs the TLS handshake, so a slow client does
+not keep the listener busy, and a failed handshake closes only that connection.
+Every call that can wait takes one `std.net.http.client.IoControl` for all its
+work. A `control` that was cancelled or has expired before the call is an error
+even when the bytes have already arrived.
+
+`ConnectionOptions.accept(channel)` consumes a TLS stream that the program has
+accepted itself and returns a `Connection` without waiting. It has the request
+limits and the ALPN policy of `ServerOptions`. A stream that has selected another
+protocol than `http/1.1`, or none although the policy requires one, gives
+`Local(120)` and the client the alert 120. Every error closes the stream.
+`Server.handshake` ends in the same call.
+`ServerOptions.listenWith(protocols)` offers other protocols before `http/1.1`, and
+`Server.negotiate(pending, control)` runs only the TLS handshake, so that the program
+can give the stream to the module of the protocol.
+
+`Connection.readRequest` returns only requests with a well-formed head, a valid Host
+and content whose end is certain. For any other request it sends an answer without
+content, ends the connection within the time that `control` has left, and returns
+the reason as `Error.Http`. The answer is 414 for a target above the head or start
+line limit, 431 for fields above a limit, 413 for a length above 2_147_483_647, and
+400 for everything else. An HTTP/1.1 request needs one Host field and an HTTP/1.0
+request has at most one. Its host and port can be empty; user information, an IPv6
+zone, a future IP version and a port above 65535 are refused.
+
+`RequestBody.readInto` answers content that is malformed or exceeds a limit of the
+policy in the same way: with 413, with 431 for trailers, or with 400. That includes a
+declared length above the policy, which is an error of the first `readInto`. The
+connection can then only close, and `finish` returns the same error. A handler that
+wants to answer itself can ask `policy -> request(request.head)` before `openBody`.
+The answers of the library have no Date field.
+
+When the client may wait for a 100 (Continue) response and none of the content has
+arrived, `readInto` sends that response before it waits for the content. A handler
+that answers without `openBody` sends the final response instead.
+
+The response head must answer the actual request, whatever method it was built
+for. A 1xx head is an `InvalidStatus` error, because a final response would still
+be missing. A body for a HEAD request is `ResponseBodyNotAllowed`, and a 2xx head
+for CONNECT is `TunnelUnavailable`. A head that was built for HEAD and states a
+length is a `BodyLengthMismatch` for any other method, unless its status is 304.
+In each case nothing is sent and the connection closes.
+
+A connection is reused only after the whole request body has been read. The
+request can also end a connection that the response head would keep: with the
+`close` option, or as HTTP/1.0 without `keep-alive` or with a transfer coding. The
+whole response is sent, the connection closes, and the outcome is `Closed`. A
+completed response that closes sends close_notify and then discards what the
+client still sends until the client closes, `control` expires or 1 MiB has arrived,
+so that unread request bytes up to that size cannot cancel the response. The answer
+to a refused request is protected in the same way.
+
+Any other failed call that consumed the connection closes it at once with
+close_notify, unless the TLS stream has failed itself, and returns the original
+error. `abort()` closes without close_notify, which tells the client that the
+response is incomplete. `Server.shutdown(deadline)` stops accepting and returns a
+`Drain` that finishes started responses as in the plain server. After its response a
+client gets a tenth of the time that is left to close, so the other responses keep
+theirs.
+
 
 ## HTTP/1.1 Client Connection Pool
 
@@ -4731,7 +4910,23 @@ explicit parsing, body, buffer, and idle-connection limits. Send an already
 prepared request with `pool! -> send(endpoint, head, body)`. An idle connection
 is eligible only when its numeric endpoint and the exact Host authority bytes
 match the request. The numeric endpoint includes the port and, for IPv6, its
-scope and flow information.
+scope and flow information. Before an idle connection is used, the pool looks at
+its socket without waiting. A connection that the server has closed, on which
+data arrived without a request, or that has failed is closed, and the request
+uses another one. `send`, `sendBefore` and `beginSend` of a `Client` make the same
+check before every request, also before the first one. They report `PeerClosed`,
+`UnexpectedResponseBytes` or the socket error and send nothing, so bytes that
+arrived before a request are never taken as its response.
+
+Every way to receive a response skips the interim (1xx) responses before the
+final one. Each head must fit into `maxHeadBytes`. After 32 interim responses the
+next one is `InformationalResponseUnsupported`, and so is 101, because no request
+asks for an upgrade. The client sends the content of a request with
+`Expect: 100-continue` without waiting, so the 100 response that the server may
+send is skipped as well. Obsolete line folding in a response head is replaced by
+spaces before the head is used. New connections send small segments at once
+(`setNoDelay`), so the content of a request does not wait until the server has
+acknowledged its head.
 
 The caller owns the resulting exchange and response body. After draining the
 body, pass its successful `finish()` outcome to `pool! -> retain(outcome)`.
@@ -4751,8 +4946,13 @@ an `std.io.async.Cancellation` value. Use
 for any new connection and the request write. Cancellation or expiration
 before checkout leaves idle connections in the pool. A controlled write uses
 the remaining time for each bounded write and advances by the bytes actually
-sent. Success restores the previous socket write timeout. A failure closes the transport without
-replaying the request.
+sent. A wait for the socket that makes no progress ends after 24 days, even when
+the deadline is later. Success restores the previous socket write timeout. A
+failure closes the transport without replaying the request. `sendBefore` of a
+`Client` and of a `Pool` looks for an early answer while it sends content, by the
+rules of the HTTPS client above, and does not send the rest of content that the
+server refuses. `send` and `beginSend` do not look for one, so they can fail with a
+socket error instead of returning such an answer.
 
 Use
 `exchange -> receiveBefore(control)` for the head and
@@ -4763,12 +4963,13 @@ and its `progress`. Pass the same deadline to bound multiple reads.
 A cancellation value with `requested: true` returns `Cancelled` before
 waiting. An elapsed deadline returns `TimedOut`. A deadline from a
 different clock returns `Deadline` with the clock error. The timed head
-read uses the remaining time for each fragment. Successful operations
-restore the socket's previous read timeout. A failed operation consumes
-the exchange or reader and closes the transport. Pass the same control to
-the connect, send, and receive operations to share one deadline. Cancellation
-uses the supplied value and cannot interrupt a synchronous socket call in
-flight.
+read uses the remaining time for each fragment. A process that Linux stops and
+resumes during a controlled call goes on waiting for the remaining time.
+Successful operations restore the socket's previous read timeout. A failed
+operation consumes the exchange or reader and closes the transport. Pass the
+same control to the connect, send, and receive operations to share one deadline.
+Cancellation uses the supplied value and cannot interrupt a synchronous socket
+call in flight.
 
 To read a response head that can be cancelled while it waits, call
 `exchange -> beginReceive(cancellation)`. It moves the exchange's transport to
@@ -4812,15 +5013,16 @@ and 308, `Refuse(Refusal)` for a rejected Location, or `Follow(RedirectStep)`.
 `Base` names the current scheme, authority, and origin-form target. The step
 borrows that base and the Location text; its next target is `pathPrefix`
 followed by `pathSuffix`, without the fragment. Relative references merge with
-the base directory, and a query-only reference keeps the base path.
+the base directory, a query-only reference keeps the base path, and a reference
+that has only a fragment keeps the whole base target.
 
 - `hop` must not be negative and must be below `maxHops`; the returned step
   carries `hop + 1`.
 - 303 changes the method to `GET` unless it is `HEAD`; 301 and 302 change only
   `POST` to `GET`; 307 and 308 preserve it. `dropsBody` reports the change.
-- Location must be visible ASCII. Userinfo, `.` or `..` path segments, an empty
-  authority, and schemes other than `http` and `https` are refused, not
-  normalized.
+- Location must be visible ASCII. Userinfo, `.` or `..` path segments, an
+  authority without a host, and schemes other than `http` and `https` are
+  refused, not normalized.
 - An HTTPS to HTTP step is refused unless `allowSchemeDowngrade` is set. A
   different scheme or authority, ignoring ASCII case and an explicit default
   port, is refused unless `allowCrossOrigin` is set. A cross-origin step sets
@@ -4832,10 +5034,11 @@ explicit policy; the client never decodes a body implicitly. A
 `DecodingPolicy` names `maxEncodedBytes`, `maxDecodedBytes`,
 `maxExpansionRatio`, `maxWindowBytes`, and which of gzip, br, and zstd it
 accepts. `acceptEncoding` returns the matching Accept-Encoding field value.
-`policy -> coding(value)` selects one Content-Encoding value: an empty value is
-`Identity`, tokens compare ASCII case-insensitively, and `x-gzip` is `Gzip`.
-A comma-separated list, a parameter, an unknown token, or a coding the policy
-does not accept is refused; stacked codings are never unwrapped.
+`policy -> coding(value)` selects one Content-Encoding value: empty list elements
+are ignored, a value without a coding is `Identity`, tokens compare ASCII
+case-insensitively, and `x-gzip` is `Gzip`. More than one coding, a parameter, an
+unknown token, or a coding the policy does not accept is refused; stacked codings
+are never unwrapped.
 
 - `policy -> decoder(coding)` returns an affine `ContentDecoder` that owns only
   the selected codec state.
