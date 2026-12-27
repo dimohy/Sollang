@@ -1,0 +1,1594 @@
+import std.crypto.sha256 as sha256
+import std.crypto.x509 as x509
+import std.io.async as asyncio
+import std.net as net
+import std.net.http.content as content
+import std.net.http.http3.client as http3
+import std.net.http.http3.message as message
+import std.net.http.http3.qpack as qpack
+import std.net.quic.client as quic
+import std.net.quic.core as core
+import std.net.quic.streams as streams
+import std.net.tls.client as tls
+import std.time as time
+import sys.file
+import sys.process as process
+import sys.runtime as runtime
+
+# The client of README.md in this folder.
+
+struct Settings {
+    host: net.Ipv4Address
+    port: Int
+    # 1 for the address ::1 instead of `host`.
+    six: Int
+    # The host that the certificate of the server has to name.
+    name: Text
+    authority: Text
+    # Seconds since 1970.
+    now: Int
+    # The digits name the versions in the order of preference.
+    versions: Int
+    seconds: Int
+    # Milliseconds for `connect`.
+    budget: Int
+    handshake: Int
+    idle: Int
+    # The limits, where 0 keeps the value of the library.
+    window: Int
+    streamWindow: Int
+    bidi: Int
+    uni: Int
+    encoded: Int
+    fields: Int
+    count: Int
+    interim: Int
+    # The number of requests at the same time, or -1 for the value of the library.
+    requests: Int
+    stall: Int
+    # Milliseconds of other work after every event.
+    busy: Int
+    poll: Int
+    zero: Int
+}
+
+# A field for a request. `fill` letters stand for a value that the script does not hold.
+struct Line {
+    name: Text
+    value: Text
+    fill: Int
+}
+
+# The method, which is empty for CONNECT, and the target of requests.
+struct Start {
+    method: Text
+    target: Text
+}
+
+# A request and what the program still has to do for it.
+struct Job {
+    # Counts the requests of the script from 1, 0 for one of `many`.
+    number: Int
+    # The place of its method and target in the list of the state.
+    start: Int
+    isTunnel: Bool
+    # The declared length of the content, or -1.
+    declared: Int
+    # The fields of the request in the list of the state.
+    firstField: Int
+    fieldEnd: Int
+    # Whether the program sends the content by itself, and the status that this waits
+    # for: 100, or 200 for any success.
+    isAutomatic: Bool
+    gate: Int
+    # The octets of the pattern that were taken and those that the program wants to send.
+    sent: Int
+    goal: Int
+    isDecoded: Bool
+    isHeld: Bool
+    # Known since the request has begun.
+    id: Option<http3.RequestId>
+    status: Int
+    count: Int
+    hasRead: Bool
+    hasSent: Bool
+    isOver: Bool
+}
+
+struct State {
+    starts: [Start; ~]
+    jobs: [Job; ~]
+    # The hash of what each of them has received, at the same places.
+    hashers: [sha256.Hasher; ~]
+    lines: [Line; ~]
+    # The first field of the next request.
+    nextField: Int
+    created: Int
+    # The octets for one call of `read`, and whether it is called once for each event.
+    readSize: Int
+    readsOnce: Bool
+    # The encoded content of the request with `isDecoded`.
+    encoded: [UInt8; ~]
+    # Whether a request waits for Openable, and whether that was printed.
+    isBusy: Bool
+    wasBusy: Bool
+    # Whether the event that is handled is Openable, and no request has begun since.
+    isOpenable: Bool
+    isLeaving: Bool
+    isEnded: Bool
+    # The requests that wait for the status 100, and the end of that.
+    gates: Int
+    gateEnd: time.Deadline
+    # The requests of `many`: those that have not begun, and the results of the others.
+    unbegun: Int
+    complete: Int
+    lost: Int
+    total: Int
+    busy: Int
+    poll: Int
+    zero: Int
+}
+
+say text: Text -> Unit uses Console {
+    text -> println
+    # run.py reads the lines while the program runs.
+    runtime.flushStandardOutput()
+}
+
+# The decimal number in `text`, or -1.
+numberOf text: Text -> Int {
+    (text -> len) > 0 and (text -> len) < 18 -> unless { -1 -> return }
+    0 => value!
+    UIntSize(0) => index!
+    index! < (text -> len) -> while {
+        text -> byte(index!) => digit
+        digit >= '0' and digit <= '9' -> unless { -1 -> return }
+        value! * 10 + Int(digit - '0') => value!
+        index! + 1 => index!
+    }
+    value!
+}
+
+setting settings: mut Settings, name: Text, value: Int -> Bool {
+    true => isKnown!
+    when {
+        name == "port" { value => settings.port }
+        name == "six" { value => settings.six }
+        name == "now" { value => settings.now }
+        name == "versions" { value => settings.versions }
+        name == "seconds" { value => settings.seconds }
+        name == "budget" { value => settings.budget }
+        name == "handshake" { value => settings.handshake }
+        name == "idle" { value => settings.idle }
+        name == "window" { value => settings.window }
+        name == "streamwindow" { value => settings.streamWindow }
+        name == "requests" { value => settings.requests }
+        name == "bidi" { value => settings.bidi }
+        name == "uni" { value => settings.uni }
+        name == "encoded" { value => settings.encoded }
+        name == "fields" { value => settings.fields }
+        name == "count" { value => settings.count }
+        name == "interim" { value => settings.interim }
+        name == "stall" { value => settings.stall }
+        name == "busy" { value => settings.busy }
+        name == "poll" { value => settings.poll }
+        name == "zero" { value => settings.zero }
+        else { false => isKnown! }
+    }
+    isKnown!
+}
+
+# The place of the first `mark` in `text`, or its length.
+find text: Text, mark: UInt8 -> UIntSize {
+    UIntSize(0) => index!
+    index! < (text -> len) and (text -> byte(index!)) != mark
+        -> while { index! + 1 => index! }
+    index!
+}
+
+after text: Text, position: UIntSize -> Text {
+    position < (text -> len)
+        -> if { text -> slice(position + 1, (text -> len) - position - 1) } else { "" }
+}
+
+readSettings: -> Option<Settings> uses Process {
+    Settings {
+        host: net.Ipv4Address { a: 127, b: 0, c: 0, d: 1 }
+        port: -1
+        six: 0
+        name: "peer.test"
+        authority: ""
+        now: 0
+        versions: 12
+        seconds: 60
+        budget: 20_000
+        handshake: 10_000
+        idle: 30_000
+        window: 0
+        streamWindow: 0
+        bidi: 0
+        uni: 16
+        encoded: 0
+        fields: 0
+        count: 0
+        interim: 32
+        requests: -1
+        stall: 60_000
+        busy: 0
+        poll: 0
+        zero: 0
+    } => settings!
+    process.arguments() => arguments
+    UIntSize(1) => index!
+    index! < (arguments -> len) -> while {
+        arguments[index!] => argument
+        find(argument, '=') => split
+        argument -> slice(0, split) => name
+        after(argument, split) => value
+        when {
+            name == "host" {
+                net.parseIpv4(value) -> when {
+                    Ok(address) { address => settings!.host }
+                    Err(_) { Option<Settings>.None -> return }
+                }
+            }
+            name == "name" { value => settings!.name }
+            name == "authority" { value => settings!.authority }
+            else {
+                numberOf(value) => number
+                number >= 0 and setting(settings!, name, number)
+                    -> unless { Option<Settings>.None -> return }
+            }
+        }
+        index! + 1 => index!
+    }
+    settings!.port >= 0 and settings!.port < 65_536
+        -> unless { Option<Settings>.None -> return }
+    Option<Settings>.Some(settings!)
+}
+
+# Returns at most `limit` leading octets, or nothing when the file is unreadable.
+load path: Text, limit: Int -> [UInt8; ~] uses File {
+    [UInt8; ~] => bytes!
+    0 => index!
+    index! < limit -> while {
+        bytes! -> push(0)
+        index! + 1 => index!
+    }
+    0 => count!
+    path -> file.openRead -> when {
+        Ok(source) {
+            source -> readIntoAt(bytes!, 0) -> when {
+                Ok(length) { Int(length) => count! }
+                Err(_) {}
+            }
+        }
+        Err(_) {}
+    }
+    [UInt8; ~] => content!
+    0 => index!
+    index! < count! -> while {
+        content! -> push(bytes![index!])
+        index! + 1 => index!
+    }
+    content!
+}
+
+octetAt index: Int -> UInt8 => UInt8((index * 7 + index / 251) % 256)
+
+# The octets `start` to `end` of the pattern.
+patternPart start: Int, end: Int -> [UInt8; ~] {
+    [UInt8; ~] => bytes!
+    bytes! -> reserve(end - start)
+    start => index!
+    index! < end -> while {
+        bytes! -> push(octetAt(index!))
+        index! + 1 => index!
+    }
+    bytes!
+}
+
+digitOf value: Int, isUpper: Bool -> UInt8 {
+    value < 10 -> if { UInt8(48 + value) -> return }
+    isUpper -> if { UInt8(55 + value) } else { UInt8(87 + value) }
+}
+
+appendText output: mut [UInt8; ~], text: Text -> Unit {
+    UIntSize(0) => index!
+    index! < (text -> len) -> while {
+        output -> push(text -> byte(index!))
+        index! + 1 => index!
+    }
+}
+
+# Appends a value as README.md writes it.
+appendValue output: mut [UInt8; ~], value: [UInt8] -> Unit {
+    0 => index!
+    index! < (value -> len) -> while {
+        value[index!] => octet
+        octet >= 32 and octet <= 126 and octet != '%' -> if { output -> push(octet) } else {
+            output -> push('%')
+            output -> push(digitOf(Int(octet) / 16, true))
+            output -> push(digitOf(Int(octet) % 16, true))
+        }
+        index! + 1 => index!
+    }
+}
+
+appendHex output: mut [UInt8; ~], bytes: [UInt8] -> Unit {
+    0 => index!
+    index! < (bytes -> len) -> while {
+        output -> push(digitOf(Int(bytes[index!]) / 16, false))
+        output -> push(digitOf(Int(bytes[index!]) % 16, false))
+        index! + 1 => index!
+    }
+}
+
+printBytes bytes: ref [UInt8; ~] -> Unit uses Console {
+    bytes -> file.borrowBytes => source
+    source -> slice(0, source -> len) -> println
+}
+
+hexadecimal digit: UInt8 -> Int {
+    digit >= 'a' -> if { Int(digit - 'a') + 10 -> return }
+    digit >= 'A' -> if { Int(digit - 'A') + 10 -> return }
+    Int(digit) - 48
+}
+
+# The octets of a value in the script, in which % and two digits stand for one.
+unescape text: Text -> [UInt8; ~] {
+    [UInt8; ~] => bytes!
+    UIntSize(0) => index!
+    index! < (text -> len) -> while {
+        text -> byte(index!) => octet
+        octet == '%' and index! + 2 < (text -> len) -> if {
+            hexadecimal(text -> byte(index! + 1)) * 16 => high
+            bytes! -> push(UInt8(high + hexadecimal(text -> byte(index! + 2))))
+            index! + 3 => index!
+        } else {
+            bytes! -> push(octet)
+            index! + 1 => index!
+        }
+    }
+    bytes!
+}
+
+control delay: Int, cancel: Bool -> Result<quic.Control, Text> uses Clock {
+    time.milliseconds(Long(delay)) -> when {
+        Ok(value) { time.monotonicClock() -> deadlineAfter(value) }
+        Err(error) { Result<time.Deadline, time.Error>.Err(error) }
+    } -> when {
+        Ok(value) { value }
+        Err(_) { Result<quic.Control, Text>.Err("clock") -> return }
+    } => deadline
+    Result<quic.Control, Text>.Ok(quic.Control {
+        deadline: deadline
+        cancellation: asyncio.Cancellation { requested: cancel }
+    })
+}
+
+# Whether the time of `deadline` has not come yet.
+isAhead deadline: time.Deadline -> Bool uses Clock {
+    deadline -> remaining(time.monotonicClock() -> now) -> when {
+        Ok(left) { (left -> asMilliseconds) > 0 }
+        Err(_) { false }
+    }
+}
+
+# Lets the time pass without a call of the library, as a program does that is busy.
+work delay: Int -> Result<Unit, Text> uses Clock {
+    control(delay, false)? => limit
+    true => isWorking!
+    isWorking! -> while { isAhead(limit.deadline) => isWorking! }
+    Result<Unit, Text>.Ok
+}
+
+verification settings: Settings -> Result<tls.Verifier, Text> uses File {
+    load("root.der", 8_192) -> x509.decode -> when {
+        Ok(value) { value }
+        Err(_) { Result<tls.Verifier, Text>.Err("root") -> return }
+    } => root
+    x509.trustStore() => trust!
+    trust! -> add(root)
+    Result<tls.Verifier, Text>.Ok(tls.Verifier {
+        trust: trust!
+        host: settings.name
+        unixSeconds: Long(settings.now)
+    })
+}
+
+versionsOf digits: Int -> [UInt32; ~] {
+    digits < 10 -> if { [UInt32; ~] } else { versionsOf(digits / 10) } => versions!
+    digits % 10 -> when {
+        == 1 { versions! -> push(1) }
+        == 2 { versions! -> push(1_798_521_807) }
+        # A version that does not exist.
+        else { versions! -> push(UInt32(digits % 10)) }
+    }
+    versions!
+}
+
+causeOf cause: core.Cause -> Text => cause -> when {
+    PeerApplication { "peer-application" }
+    PeerTransport { "peer-transport" }
+    LocalApplication { "local-application" }
+    LocalTransport { "local-transport" }
+    PeerReset { "peer-reset" }
+    IdleTimeout { "idle" }
+    HandshakeTimeout { "handshake" }
+}
+
+# Prints the reason for the end of the program after `label`.
+report label: Text, error: quic.Error -> Unit uses Console => error -> when {
+    InvalidOptions { say("$label options") }
+    Random { say("$label random") }
+    Socket(cause) { say("$label socket $(cause.code)") }
+    Deadline(_) { say("$label deadline") }
+    TimedOut { say("$label timed-out") }
+    Cancelled { say("$label cancelled") }
+    Closed(ending) {
+        causeOf(ending.cause) => cause
+        say("$label ended $cause $(ending.code)")
+    }
+}
+
+nameOf refusal: http3.Refusal -> Text => refusal -> when {
+    Closed { "closed" }
+    OutOfOrder { "out-of-order" }
+    WrongLength { "wrong-length" }
+    HeadTooLarge { "head-too-large" }
+    Busy { "busy" }
+    Leaving { "leaving" }
+    Unwanted { "unwanted" }
+}
+
+isUnwanted refusal: http3.Refusal -> Bool => refusal -> when {
+    Unwanted { true }
+    else { false }
+}
+
+# Whether the request has ended in the meantime. Its Cancelled event is on the way.
+isClosed refusal: http3.Refusal -> Bool => refusal -> when {
+    Closed { true }
+    else { false }
+}
+
+resultOf result: Result<Unit, http3.Refusal> -> Text => result -> when {
+    Ok { "done" }
+    Err(refusal) { nameOf(refusal) }
+}
+
+smaller left: Int, right: Int -> Int => left < right -> if { left } else { right }
+
+# `value`, or `usual` when it is 0.
+chosen value: Int, usual: Int -> Int => value > 0 -> if { value } else { usual }
+
+decoding: -> content.DecodingPolicy => content.DecodingPolicy {
+    maxEncodedBytes: 16_777_216
+    maxDecodedBytes: 16_777_216
+    maxExpansionRatio: 10_000
+    maxWindowBytes: 8_388_608
+    acceptGzip: true
+    acceptBrotli: true
+    acceptZstd: true
+}
+
+peerOf settings: Settings -> net.Endpoint {
+    settings.six == 1 -> if {
+        net.Ipv6Address { a: 0, b: 0, c: 0, d: 0, e: 0, f: 0, g: 0, h: 1 } => address
+        net.Endpoint.V6(net.Ipv6Endpoint { address: address, port: UInt16(settings.port), flowInfo: 0, scopeId: 0 }) -> return
+    }
+    net.Endpoint.V4(net.Ipv4Endpoint { address: settings.host, port: UInt16(settings.port) })
+}
+
+# The options of the library with the changes of the command line. A field of a field
+# cannot be changed in place, so both structures are made again.
+adapted options: move http3.Options, settings: Settings -> http3.Options {
+    options.fields => fields
+    options.maxStreams => maxStreams
+    transportOf(options.transport, settings) => transport
+    http3.Options {
+        transport: transport
+        maxStreams: settings.requests < 0 -> if { maxStreams } else { settings.requests }
+        authority: settings.authority
+        fields: qpack.Limits {
+            maxEncodedBytes: chosen(settings.encoded, fields.maxEncodedBytes)
+            maxSectionBytes: chosen(settings.fields, fields.maxSectionBytes)
+            maxFieldCount: chosen(settings.count, fields.maxFieldCount)
+        }
+        maxInterim: settings.interim
+        stallTimeout: milliseconds(settings.stall)
+    }
+}
+
+transportOf options: move quic.Options, settings: Settings -> quic.Options {
+    options => transport!
+    versionsOf(settings.versions) => versions
+    versions => transport!.versions
+    transport!.limits => usual
+    streams.Limits {
+        connectionWindow: settings.window > 0 -> if { UInt64(settings.window) } else { usual.connectionWindow }
+        streamWindow: settings.streamWindow > 0 -> if { UInt64(settings.streamWindow) } else { usual.streamWindow }
+        bidirectionalStreams: UInt64(settings.bidi)
+        unidirectionalStreams: UInt64(settings.uni)
+        streamSendBuffer: usual.streamSendBuffer
+        connectionSendBuffer: usual.connectionSendBuffer
+    } => limits
+    limits => transport!.limits
+    milliseconds(settings.idle) => transport!.idleTimeout
+    milliseconds(settings.handshake) => transport!.handshakeTimeout
+    transport!
+}
+
+milliseconds count: Int -> time.Duration {
+    time.milliseconds(Long(count)) -> when {
+        Ok(value) { value }
+        Err(_) { milliseconds(0) }
+    }
+}
+
+createJob number: Int, start: Int -> Job => Job {
+    number: number
+    start: start
+    isTunnel: false
+    declared: 0
+    firstField: 0
+    fieldEnd: 0
+    isAutomatic: true
+    gate: 0
+    sent: 0
+    goal: 0
+    isDecoded: false
+    isHeld: false
+    id: Option<http3.RequestId>.None
+    status: 0
+    count: 0
+    hasRead: false
+    hasSent: false
+    isOver: false
+}
+
+impl Job {
+    isNamed: self, id: http3.RequestId -> Bool => self.id -> when {
+        Some(own) { own -> isSame(id) }
+        None { false }
+    }
+
+    hasBegun: self -> Bool => self.id -> when {
+        Some(_) { true }
+        None { false }
+    }
+
+    # Whether the program has to send something now.
+    isSending: self -> Bool {
+        self.isOver or self.hasSent or self.gate > 0
+            -> if { false -> return }
+        self.isAutomatic or self.sent < self.goal
+    }
+}
+
+store jobs: mut [Job; ~], index: Int, job: Job -> Unit {
+    job => jobs[index]
+}
+
+printFields label: Text, number: Int, fields: ref message.Fields -> Unit uses Console {
+    0 => index!
+    index! < (fields -> count) -> while {
+        [UInt8; ~] => bytes!
+        appendText(bytes!, "$label $number ")
+        appendText(bytes!, fields -> name(index!))
+        bytes! -> push(' ')
+        fields -> valueBytes(index!) => value
+        appendValue(bytes!, value)
+        printBytes(bytes!)
+        index! + 1 => index!
+    }
+}
+
+# Adds one field to the head of a request.
+addField writer: mut message.RequestWriter, line: Line -> Bool {
+    line.fill > 0 -> if {
+        [UInt8; ~] => letters!
+        0 => index!
+        index! < line.fill -> while {
+            letters! -> push('a')
+            index! + 1 => index!
+        }
+        letters!
+    } else { unescape(line.value) } => bytes
+    bytes -> file.borrowBytes => source
+    source -> slice(0, source -> len) => value
+    writer -> field(line.name, value) -> when {
+        Ok { true }
+        Err(_) { false }
+    }
+}
+
+headOf link: ref http3.Client, job: Job, start: ref Start, lines: ref [Line; ~] -> Option<message.RequestHead> {
+    job.isTunnel -> if { link -> tunnel(start.target) } else {
+        job.declared >= 0
+            -> if { Option<UInt64>.Some(UInt64(job.declared)) } else { Option<UInt64>.None } => length
+        link -> request(start.method, start.target, length)
+    } -> when {
+        Ok(value) { value }
+        Err(_) { Option<message.RequestHead>.None -> return }
+    } => writer!
+    job.firstField => index!
+    index! < job.fieldEnd -> while {
+        addField(writer!, lines[index!]) -> unless { Option<message.RequestHead>.None -> return }
+        index! + 1 => index!
+    }
+    writer! -> finish -> when {
+        Ok(head) { Option<message.RequestHead>.Some(head) }
+        Err(_) { Option<message.RequestHead>.None }
+    }
+}
+
+impl State {
+    find: self, id: http3.RequestId -> Int {
+        0 => index!
+        index! < (self.jobs -> len) -> while {
+            self.jobs[index!] -> isNamed(id) -> if { index! -> return }
+            index! + 1 => index!
+        }
+        -1
+    }
+
+    # The place of a request of the script, or -1.
+    placeOf: self, number: Int -> Int {
+        0 => index!
+        index! < (self.jobs -> len) -> while {
+            self.jobs[index!].number == number -> if { index! -> return }
+            index! + 1 => index!
+        }
+        -1
+    }
+
+    isOverAt: self, index: Int -> Bool => self.jobs[index].isOver
+
+    # Whether no request is left that `wait` waits for.
+    isQuiet: self -> Bool {
+        0 => index!
+        index! < (self.jobs -> len) -> while {
+            self.jobs[index!].isOver or self.jobs[index!].isHeld
+                -> unless { false -> return }
+            index! + 1 => index!
+        }
+        true
+    }
+
+    # ---- The beginning of requests
+
+    # Adds a request with the fields that the script has given since the last one.
+    add: mut self, given: Job, link: mut http3.Client -> Unit uses Console, Clock {
+        given => job!
+        self.nextField => job!.firstField
+        self.lines -> len => job!.fieldEnd
+        self.lines -> len => self.nextField
+        self.jobs -> push(job!)
+        self.hashers -> push(sha256.create())
+        job!.number > 0 -> if { job!.number => self.created }
+        job!.gate == 100 -> if {
+            self.gates + 1 => self.gates
+            control(1_000, false) -> when {
+                Ok(limit) { limit.deadline => self.gateEnd }
+                Err(_) {}
+            }
+        }
+        self -> beginMore(link)
+    }
+
+    # Begins requests in their order for as long as the server permits.
+    beginMore: mut self, link: mut http3.Client -> Unit uses Console, Clock {
+        0 => index!
+        index! < (self.jobs -> len) and not self.isBusy
+            -> while {
+                self.jobs[index!].isOver or (self.jobs[index!] -> hasBegun)
+                    -> unless { self -> begin(index!, link) }
+                index! + 1 => index!
+            }
+    }
+
+    begin: mut self, index: Int, link: mut http3.Client -> Unit uses Console, Clock {
+        self.jobs[index] => job!
+        headOf(link, job!, self.starts[job!.start], self.lines) -> when {
+            Some(value) { value }
+            None {
+                say("invalid $(job!.number)")
+                self -> lose(index)
+                return
+            }
+        } => head
+        job!.isAutomatic and job!.goal == 0 and job!.gate == 0 => isWhole
+        [UInt8; ~] => nothing
+        isWhole -> if { link -> send(head, nothing) } else { link -> begin(head) } => result
+        result -> when {
+            Ok(id) {
+                false => self.isOpenable
+                Option<http3.RequestId>.Some(id) => job!.id
+                isWhole => job!.hasSent
+                store(self.jobs, index, job!)
+                self -> feed(index, link)
+            }
+            Err(refusal) => refusal -> when {
+                Busy {
+                    true => self.isBusy
+                    self.wasBusy -> unless { say("busy") }
+                    true => self.wasBusy
+                    # The event has promised room.
+                    self.isOpenable -> if { say("busy again") }
+                }
+                else {
+                    job!.number > 0 -> if {
+                        nameOf(refusal) => reason
+                        say("refused $(job!.number) $reason")
+                    }
+                    self -> lose(index)
+                }
+            }
+        }
+    }
+
+    # ---- The end of requests
+
+    # Ends a request without a complete response.
+    lose: mut self, index: Int -> Unit {
+        self.jobs[index] => job!
+        job!.isOver -> if { return }
+        true => job!.isOver
+        job!.gate == 100 -> if { self.gates - 1 => self.gates }
+        store(self.jobs, index, job!)
+        job!.number == 0 -> if {
+            self.lost + 1 => self.lost
+            self -> renew(index)
+        }
+    }
+
+    # Ends a request when both sides are over.
+    settle: mut self, index: Int -> Unit {
+        self.jobs[index] => job!
+        job!.hasRead and job!.hasSent and not job!.isOver
+            -> unless { return }
+        job!.number == 0 and job!.status != 200 -> if {
+            self -> lose(index)
+            return
+        }
+        true => job!.isOver
+        store(self.jobs, index, job!)
+        job!.number == 0 -> if {
+            self.complete + 1 => self.complete
+            self.total + job!.count => self.total
+            self -> renew(index)
+        }
+    }
+
+    # Puts the next request of `many` into the place of one that is over.
+    renew: mut self, index: Int -> Unit {
+        self.unbegun > 0 and not self.isEnded and not self.isLeaving
+            -> unless { return }
+        self.unbegun - 1 => self.unbegun
+        createJob(0, self.jobs[index].start) => job
+        store(self.jobs, index, job)
+    }
+
+    # ---- Sending
+
+    # Gives the library as much of the content as it takes. A call that is refused with
+    # Closed needs no answer, since a Cancelled event comes.
+    feed: mut self, index: Int, link: mut http3.Client -> Unit uses Console {
+        self.jobs[index] => job!
+        job! -> isSending -> unless { return }
+        job!.id -> when {
+            Some(value) { value }
+            None { return }
+        } => id
+        true => hasRoom!
+        hasRoom! and job!.sent < job!.goal -> while {
+            job!.goal - job!.sent => left
+            patternPart(job!.sent, job!.sent + smaller(left, 16_384)) => bytes
+            link -> write(id, bytes, 0) => result
+            result -> when {
+                Ok(count) {
+                    job!.sent + count => job!.sent
+                    count == (bytes -> len) => hasRoom!
+                }
+                Err(refusal) {
+                    isClosed(refusal) -> if {
+                        store(self.jobs, index, job!)
+                        return
+                    }
+                    nameOf(refusal) => reason
+                    say("refused $(job!.number) $reason")
+                    job!.sent => job!.goal
+                    job!.isAutomatic or isUnwanted(refusal) => job!.hasSent
+                    store(self.jobs, index, job!)
+                    self -> settle(index)
+                    return
+                }
+            }
+        }
+        store(self.jobs, index, job!)
+        job!.isAutomatic and job!.sent == job!.goal
+            -> unless { return }
+        link -> finish(id) => result
+        result -> when {
+            Ok {}
+            Err(refusal) {
+                isClosed(refusal) -> if { return }
+                nameOf(refusal) => reason
+                say("refused $(job!.number) $reason")
+            }
+        }
+        true => job!.hasSent
+        store(self.jobs, index, job!)
+        self -> settle(index)
+    }
+
+    # Lets content go that has waited for an interim response or for its time.
+    open: mut self, index: Int, link: mut http3.Client -> Unit uses Console {
+        self.jobs[index] => job!
+        job!.gate == 100 -> if { self.gates - 1 => self.gates }
+        0 => job!.gate
+        store(self.jobs, index, job!)
+        self -> feed(index, link)
+    }
+
+    openLate: mut self, link: mut http3.Client -> Unit uses Console, Clock {
+        self.gates > 0 and not isAhead(self.gateEnd)
+            -> unless { return }
+        0 => index!
+        index! < (self.jobs -> len) -> while {
+            self.jobs[index!].gate == 100 and (self.jobs[index!] -> hasBegun) and not self.jobs[index!].isOver
+                -> if { self -> open(index!, link) }
+            index! + 1 => index!
+        }
+    }
+
+    # ---- Receiving
+
+    onInterim: mut self, reply: move http3.Reply, link: mut http3.Client -> Unit uses Console {
+        self -> find(reply.id) => index
+        index >= 0 -> unless {
+            say("unknown interim")
+            return
+        }
+        self.jobs[index].number => number
+        number > 0 -> if {
+            say("interim $number $(reply.head.info.status)")
+            printFields("field", number, reply.head.fields)
+        }
+        self.jobs[index].gate == 100 -> if { self -> open(index, link) }
+    }
+
+    onReply: mut self, reply: move http3.Reply, link: mut http3.Client -> Unit uses Console, Clock {
+        self -> find(reply.id) => index
+        index >= 0 -> unless {
+            say("unknown reply")
+            return
+        }
+        self.jobs[index] => job!
+        reply.head.info.status => job!.status
+        job!.number > 0 -> if {
+            say("reply $(job!.number) $(job!.status)")
+            printFields("field", job!.number, reply.head.fields)
+        }
+        job!.isTunnel and not reply.head.info.tunnel
+            -> if {
+                # The library has ended the request, since there is no tunnel.
+                true => job!.hasSent
+            }
+        store(self.jobs, index, job!)
+        job!.gate > 0 -> if { self -> open(index, link) }
+        self -> collect(index, link)
+    }
+
+    # Whether reads for nothing take nothing.
+    isHarmless: self, id: http3.RequestId, link: mut http3.Client -> Bool uses Clock {
+        [UInt8; ~] => nothing!
+        link -> read(id, nothing!, 0) => first
+        link -> read(id, nothing!, -1) => second
+        (nothing! -> len) == 0 and (first -> isEmpty) and (second -> isEmpty)
+    }
+
+    # Reads what has arrived.
+    collect: mut self, index: Int, link: mut http3.Client -> Unit uses Console, Clock {
+        self.jobs[index] => job!
+        job!.isHeld or job!.isOver or job!.hasRead or job!.status == 0
+            -> if { return }
+        job!.id -> when {
+            Some(value) { value }
+            None { return }
+        } => id
+        true => goesOn!
+        goesOn! -> while {
+            self.zero == 1 and not (self -> isHarmless(id, link))
+                -> if { say("read for nothing took something") }
+            [UInt8; ~] => bytes!
+            link -> read(id, bytes!, self.readSize) => result
+            result -> when {
+                Data(count) {
+                    count == (bytes! -> len) and count > 0 and count <= self.readSize
+                        -> unless { say("read $count of $(self.readSize) with $(bytes! -> len)") }
+                    job!.isDecoded -> if { appendAll(self.encoded, bytes!) } else {
+                        self -> update(index, bytes!)
+                        job!.count + count => job!.count
+                    }
+                    self.readsOnce and not self.isEnded -> if { false => goesOn! }
+                }
+                Pending { false => goesOn! }
+                End {
+                    false => goesOn!
+                    true => job!.hasRead
+                }
+                # The Cancelled event tells why.
+                Closed { false => goesOn! }
+            }
+        }
+        store(self.jobs, index, job!)
+        job!.hasRead -> if { self -> completeAt(index, id, link) }
+    }
+
+    # Adds received octets to the hash of a request.
+    update: mut self, index: Int, bytes: [UInt8] -> Unit {
+        (self.hashers -> len) - 1 => last
+        self.hashers -> exchange(index, last)
+        self.hashers -> take(last) => hasher!
+        hasher! -> update(bytes)
+        self.hashers -> push(hasher!)
+        self.hashers -> exchange(index, last)
+    }
+
+    # Prints the line for the end of a response, or for the part of it that has arrived,
+    # and begins a new hash.
+    printContent: mut self, label: Text, index: Int -> Unit uses Console {
+        (self.hashers -> len) - 1 => last
+        self.hashers -> exchange(index, last)
+        self.hashers -> take(last) => hasher
+        hasher -> finish => digest
+        self.hashers -> push(sha256.create())
+        self.hashers -> exchange(index, last)
+        [UInt8; ~] => bytes!
+        appendText(bytes!, "$label $(self.jobs[index].number) $(self.jobs[index].count) ")
+        appendHex(bytes!, digest)
+        printBytes(bytes!)
+    }
+
+    # Prints the end of a response.
+    completeAt: mut self, index: Int, id: http3.RequestId, link: mut http3.Client -> Unit uses Console {
+        self.jobs[index] => job!
+        job!.isDecoded -> if {
+            decoded(self.encoded) => bytes
+            self -> update(index, bytes)
+            bytes -> len => job!.count
+            store(self.jobs, index, job!)
+        }
+        job!.number > 0 -> if {
+            self -> printContent("end", index)
+            link -> trailers(id) => trailers
+            trailers -> when {
+                Some(fields) { printFields("trailer", job!.number, fields) }
+                None {}
+            }
+            runtime.flushStandardOutput()
+        }
+        self -> settle(index)
+    }
+
+    onCancelled: mut self, cancellation: http3.Cancellation -> Unit uses Console {
+        self -> find(cancellation.id) => index
+        index >= 0 -> unless {
+            say("unknown cancellation")
+            return
+        }
+        self.jobs[index] => job
+        job.number > 0 -> if {
+            job.count > 0 -> if { self -> printContent("part", index) }
+            cancellation.cause -> when {
+                Reset(code) { say("cancelled $(job.number) reset $code") }
+                Unprocessed { say("cancelled $(job.number) unprocessed") }
+                Malformed { say("cancelled $(job.number) malformed") }
+                TooLarge { say("cancelled $(job.number) too-large") }
+                Stalled { say("cancelled $(job.number) stalled") }
+                Disconnected { say("cancelled $(job.number) disconnected") }
+            }
+        }
+        self -> lose(index)
+    }
+
+    # What has arrived completely stays readable, and nothing else follows. A program that
+    # reads once for each event has got everything before, or loses it here.
+    onStopped: mut self, ending: core.Ending, link: mut http3.Client -> Unit uses Console, Clock {
+        true => self.isEnded
+        0 => index!
+        index! < (self.jobs -> len) and not self.readsOnce
+            -> while {
+                self.jobs[index!] -> hasBegun -> if { self -> collect(index!, link) }
+                index! + 1 => index!
+            }
+        causeOf(ending.cause) => cause
+        say("stopped $cause $(ending.code)")
+        false => self.isBusy
+        self -> beginMore(link)
+        0 => index!
+        index! < (self.jobs -> len) -> while {
+            self.jobs[index!].isHeld -> unless { self -> lose(index!) }
+            index! + 1 => index!
+        }
+    }
+
+    handle: mut self, event: move http3.Event, link: mut http3.Client -> Unit uses Console, Clock {
+        event -> when {
+            Interim(reply) { self -> onInterim(reply, link) }
+            Reply(reply) { self -> onReply(reply, link) }
+            Readable(id) {
+                self -> find(id) => index
+                index >= 0 -> if { self -> collect(index, link) }
+            }
+            Writable(id) {
+                self -> find(id) => index
+                index >= 0 -> if { self -> feed(index, link) }
+            }
+            Cancelled(cancellation) { self -> onCancelled(cancellation) }
+            Openable {
+                false => self.isBusy
+                true => self.isOpenable
+            }
+            GoAway {
+                say("goaway")
+                true => self.isLeaving
+                false => self.isBusy
+            }
+            Stopped(ending) { self -> onStopped(ending, link) }
+        }
+        self -> beginMore(link)
+        false => self.isOpenable
+        runtime.flushStandardOutput()
+    }
+
+    # Waits for one event until the time of `limit`, and returns false when it is over.
+    step: mut self, link: mut http3.Client, limit: quic.Control -> Result<Bool, Text> uses Console, Network, Random, Clock {
+        self.poll == 1 or self.gates > 0 => isShort
+        isShort -> if { control(self.poll == 1 -> if { 0 } else { 50 }, false)? } else { limit } => current
+        link -> next(current) => result
+        result -> when {
+            Ok(event) { self -> handle(event, link) }
+            Err(error) => error -> when {
+                TimedOut {
+                    self -> openLate(link)
+                    Result<Bool, Text>.Ok(isShort and isAhead(limit.deadline)) -> return
+                }
+                else {
+                    report("failed", error)
+                    Result<Bool, Text>.Err("") -> return
+                }
+            }
+        }
+        self.busy > 0 -> if { work(self.busy)? }
+        Result<Bool, Text>.Ok(true)
+    }
+}
+
+isEmpty result: http3.ReadResult -> Bool => result -> when {
+    Data(count) { count == 0 }
+    else { true }
+}
+
+appendAll output: mut [UInt8; ~], bytes: [UInt8] -> Unit {
+    0 => index!
+    index! < (bytes -> len) -> while {
+        output -> push(bytes[index!])
+        index! + 1 => index!
+    }
+}
+
+# The content without its coding, which `/gzip` of the servers uses.
+decoded bytes: [UInt8] -> [UInt8; ~] {
+    [UInt8; ~] => output!
+    decoding() => policy
+    policy -> coding("gzip") -> when {
+        Ok(value) { value }
+        Err(_) { output! -> return }
+    } => coding
+    policy -> decoder(coding) -> when {
+        Ok(value) { value }
+        Err(_) { output! -> return }
+    } => decoder!
+    decoder! -> write(bytes) -> when {
+        Ok(_) {}
+        Err(_) { output! -> return }
+    }
+    # An error leaves nothing, or a part whose hash is another one.
+    decoder! -> finish(output!) => finished
+    output!
+}
+
+struct Amount {
+    index: Int
+    count: Int
+}
+
+# What a step of the script waits for.
+enum Goal {
+    # All requests are over that are not on hold.
+    Quiet
+    # The request at this place is over.
+    Over(Int)
+    # Its response has begun.
+    Begun(Int)
+    # So many octets of its response were read.
+    Arrived(Amount)
+    # Everything that the script wanted to write was taken.
+    Written(Int)
+    Leaving
+    End
+    # All requests of `many` are over.
+    Many(Int)
+}
+
+impl State {
+    # The requests of `many` that cannot begin any more. The self-hosted compiler takes a
+    # comparison for false when such an `if` stands in the sum itself.
+    forgone: self -> Int => self.isLeaving -> if { self.unbegun } else { 0 }
+
+    isReached: self, goal: Goal -> Bool => goal -> when {
+        Quiet { self -> isQuiet }
+        Over(index) { self -> isOverAt(index) }
+        Begun(index) { self.jobs[index].status > 0 or self.jobs[index].isOver }
+        Arrived(amount) { self.jobs[amount.index].count >= amount.count or self.jobs[amount.index].isOver }
+        Written(index) { self.jobs[index].sent == self.jobs[index].goal or self.jobs[index].isOver }
+        Leaving { self.isLeaving }
+        End { false }
+        Many(count) { self.complete + self.lost + (self -> forgone) >= count }
+    }
+
+    # Serves the connection until the goal is reached or the connection has ended.
+    until: mut self, goal: Goal, link: mut http3.Client, whole: quic.Control -> Result<Bool, Text> uses Console, Network, Random, Clock {
+        self.isEnded or (self -> isReached(goal)) => isDone!
+        not isDone! -> while {
+            self -> step(link, whole)?
+                -> unless { Result<Bool, Text>.Err("timed-out") -> return }
+            self.isEnded or (self -> isReached(goal)) => isDone!
+        }
+        Result<Bool, Text>.Ok(true)
+    }
+}
+
+# A line of the script: its first word and the rest.
+struct Step {
+    name: Text
+    rest: Text
+}
+
+# The word of `text` with this index, and everything from it on.
+wordAt text: Text, index: Int -> Text {
+    restAt(text, index) => rest
+    rest -> slice(0, find(rest, ' '))
+}
+
+restAt text: Text, index: Int -> Text => index == 0 -> if { text } else { restAt(after(text, find(text, ' ')), index - 1) }
+
+numberAt text: Text, index: Int -> Int => numberOf(wordAt(text, index))
+
+beginsRequest name: Text -> Bool {
+    name == "get" or name == "head" or name == "ask" or name == "decode"
+        -> if { true -> return }
+    name == "post" or name == "unsized" or name == "expect" or name == "connect"
+        -> if { true -> return }
+    name == "open" or name == "tunnel"
+}
+
+# The request that a step of the script begins, or None for another step.
+jobOf step: Step, number: Int, start: Int -> Option<Job> {
+    beginsRequest(step.name) -> unless { Option<Job>.None -> return }
+    createJob(number, start) => job!
+    numberAt(step.rest, 1) => size
+    # The self-hosted compiler loses what the arms of a `when` without a value assign to a
+    # local name, so every question is an `if` of its own.
+    step.name == "decode" -> if { true => job!.isDecoded }
+    step.name == "post" or step.name == "unsized" or step.name == "expect"
+        -> if { size => job!.goal }
+    step.name == "post" or step.name == "expect" or step.name == "open"
+        -> if { size => job!.declared }
+    step.name == "unsized" -> if { -1 => job!.declared }
+    step.name == "expect" -> if { 100 => job!.gate }
+    step.name == "connect" -> if {
+        size => job!.goal
+        200 => job!.gate
+    }
+    step.name == "connect" or step.name == "tunnel"
+        -> if { true => job!.isTunnel }
+    # The size - of `open` gives -1, which declares nothing.
+    step.name == "open" or step.name == "tunnel"
+        -> if { false => job!.isAutomatic }
+    Option<Job>.Some(job!)
+}
+
+startOf step: Step -> Start {
+    wordAt(step.rest, 0) => target
+    step.name == "ask"
+        -> if { Start { method: target, target: wordAt(step.rest, 1) } -> return }
+    step.name == "connect" or step.name == "tunnel"
+        -> if { Start { method: "", target: target } -> return }
+    step.name == "head" -> if { Start { method: "HEAD", target: target } -> return }
+    step.name == "get" or step.name == "decode"
+        -> if { Start { method: "GET", target: target } -> return }
+    Start { method: "POST", target: target }
+}
+
+impl State {
+    # Adds the fields that belong to a step itself.
+    prepare: mut self, step: Step -> Unit {
+        step.name == "expect"
+            -> if { self.lines -> push(Line { name: "expect", value: "100-continue", fill: 0 }) }
+        step.name == "decode"
+            -> if { self.lines -> push(Line { name: "accept-encoding", value: decoding() -> acceptEncoding, fill: 0 }) }
+    }
+
+    # ---- Steps that call the library for one request
+
+    write: mut self, index: Int, count: Int, link: mut http3.Client, whole: quic.Control -> Result<Bool, Text> uses Console, Network, Random, Clock {
+        self.jobs[index] => job!
+        job!.id -> when {
+            Some(value) { value }
+            None {
+                say("refused $(job!.number) closed")
+                Result<Bool, Text>.Ok(true) -> return
+            }
+        } => id
+        # A call that is refused changes nothing, so the first one shows the reason.
+        patternPart(job!.sent, job!.sent + smaller(count, 16_384)) => bytes
+        link -> write(id, bytes, 0) => result
+        result -> when {
+            Ok(taken) {
+                job!.sent + count => job!.goal
+                job!.sent + taken => job!.sent
+                store(self.jobs, index, job!)
+                self -> feed(index, link)
+                self -> until(Goal.Written(index), link, whole)? => done
+                # The request can end before everything was taken.
+                self.jobs[index].sent < self.jobs[index].goal
+                    -> if { say("refused $(job!.number) closed") }
+                Result<Bool, Text>.Ok(true)
+            }
+            Err(refusal) {
+                nameOf(refusal) => reason
+                say("refused $(job!.number) $reason")
+                isUnwanted(refusal) -> if {
+                    true => job!.hasSent
+                    store(self.jobs, index, job!)
+                    self -> settle(index)
+                }
+                Result<Bool, Text>.Ok(true)
+            }
+        }
+    }
+
+    # `trailer` is empty, or a name and a value.
+    finish: mut self, index: Int, trailer: Text, link: mut http3.Client -> Unit uses Console {
+        self.jobs[index] => job!
+        job!.id -> when {
+            Some(value) { value }
+            None {
+                say("refused $(job!.number) closed")
+                return
+            }
+        } => id
+        (trailer -> len) == 0 -> if { link -> finish(id) } else {
+            http3.trailerSection() => section!
+            section! -> field(wordAt(trailer, 0), restAt(trailer, 1)) -> when {
+                Ok {}
+                Err(_) {
+                    say("invalid $(job!.number)")
+                    return
+                }
+            }
+            link -> finishWith(id, section!)
+        } => result
+        result -> when {
+            Ok {
+                true => job!.hasSent
+                store(self.jobs, index, job!)
+                self -> settle(index)
+            }
+            Err(refusal) {
+                nameOf(refusal) => reason
+                say("refused $(job!.number) $reason")
+            }
+        }
+    }
+
+    # Uses the name of a request that is over.
+    useOld: self, index: Int, link: mut http3.Client -> Unit uses Console, Clock {
+        self.jobs[index].id -> when {
+            Some(value) { value }
+            None { return }
+        } => id
+        patternPart(0, 1) => bytes
+        link -> write(id, bytes, 0) => written
+        written -> when {
+            Ok(count) { "took" }
+            Err(refusal) { nameOf(refusal) }
+        } => first
+        link -> finish(id) => finished
+        resultOf(finished) => second
+        http3.trailerSection() => section!
+        section! -> field("x-old", "1") => added
+        link -> finishWith(id, section!) => trailed
+        resultOf(trailed) => third
+        [UInt8; ~] => content!
+        link -> read(id, content!, 10) => result
+        result -> when {
+            Data(_) { "data" }
+            Pending { "pending" }
+            End { "end" }
+            Closed { "closed" }
+        } => fourth
+        link -> trailers(id) => trailers
+        trailers -> when {
+            Some(_) { "some" }
+            None { "none" }
+        } => fifth
+        say("gone $(self.jobs[index].number) $first $second $third $fourth $fifth")
+        link -> cancel(id, 268)
+    }
+
+    # Makes `count` requests, never more than `most` at the same time.
+    many: mut self, rest: Text, link: mut http3.Client, whole: quic.Control -> Result<Bool, Text> uses Console, Network, Random, Clock {
+        numberAt(rest, 0) => count
+        numberAt(rest, 1) => most
+        count > 0 and most > 0 -> unless { Result<Bool, Text>.Err("script") -> return }
+        smaller(most, count) => places
+        self.jobs -> len => before
+        count - places => self.unbegun
+        self.starts -> push(Start { method: "GET", target: wordAt(rest, 2) })
+        0 => self.complete
+        0 => self.lost
+        0 => self.total
+        0 => index!
+        index! < places -> while {
+            self.jobs -> push(createJob(0, (self.starts -> len) - 1))
+            self.hashers -> push(sha256.create())
+            index! + 1 => index!
+        }
+        self -> beginMore(link)
+        self -> until(Goal.Many(count), link, whole) => result
+        (self.jobs -> len) > before -> while {
+            self.jobs -> take((self.jobs -> len) - 1) => old
+            self.hashers -> take((self.hashers -> len) - 1) => hasher
+        }
+        count - self.complete => lost
+        say("many $(self.complete) $lost $(self.total)")
+        result
+    }
+
+    # ---- The script
+
+    hold: mut self, index: Int, isHeld: Bool, link: mut http3.Client -> Unit uses Console, Clock {
+        self.jobs[index] => job!
+        isHeld => job!.isHeld
+        store(self.jobs, index, job!)
+        self -> collect(index, link)
+    }
+
+    # Does a step for one request, or returns None for another step.
+    performOne: mut self, step: Step, link: mut http3.Client, whole: quic.Control -> Result<Bool, Text> uses Console, Network, Random, Clock {
+        numberAt(step.rest, 0) => number
+        self -> placeOf(number) => index
+        index >= 0 and number > 0
+            -> unless { Result<Bool, Text>.Err("script") -> return }
+        numberAt(step.rest, 1) => second
+        when {
+            step.name == "write" { self -> write(index, second, link, whole)? => done }
+            step.name == "finish" { self -> finish(index, restAt(step.rest, 1), link) }
+            step.name == "cancel" {
+                # A number that is too large for this program stands for 2^62.
+                second < 0 -> if { UInt64(4_611_686_018_427_387_904) } else { UInt64(second) } => code
+                self.jobs[index].id -> when {
+                    Some(id) { link -> cancel(id, code) }
+                    None {}
+                }
+                self -> lose(index)
+            }
+            step.name == "hold" { self -> hold(index, true, link) }
+            step.name == "resume" { self -> hold(index, false, link) }
+            step.name == "wait" { self -> until(Goal.Over(index), link, whole)? => done }
+            step.name == "reply" { self -> until(Goal.Begun(index), link, whole)? => done }
+            step.name == "arrived" { self -> until(Goal.Arrived(Amount { index: index, count: second }), link, whole)? => done }
+            step.name == "gone" { self -> useOld(index, link) }
+            else { Result<Bool, Text>.Err("script") -> return }
+        }
+        Result<Bool, Text>.Ok(true)
+    }
+
+    # Does one line of the script.
+    perform: mut self, step: Step, link: mut http3.Client, whole: quic.Control -> Result<Bool, Text> uses Console, Network, Random, Clock {
+        self -> prepare(step)
+        jobOf(step, self.created + 1, self.starts -> len) -> when {
+            Some(job) {
+                self.starts -> push(startOf(step))
+                self -> add(job, link)
+                Result<Bool, Text>.Ok(true) -> return
+            }
+            None {}
+        }
+        numberAt(step.rest, 0) => first
+        when {
+            step.name == "field" {
+                self.lines -> push(Line { name: wordAt(step.rest, 0), value: restAt(step.rest, 1), fill: 0 })
+            }
+            step.name == "fill" { self.lines -> push(Line { name: "x-fill", value: "", fill: first }) }
+            step.name == "many" { self -> many(step.rest, link, whole)? => done }
+            step.name == "read" {
+                first => self.readSize
+                true => self.readsOnce
+            }
+            step.name == "wait" {
+                first >= 0 -> if { self -> performOne(step, link, whole) -> return }
+                self -> until(Goal.Quiet, link, whole)? => done
+            }
+            step.name == "leaving" { self -> until(Goal.Leaving, link, whole)? => done }
+            step.name == "end" { self -> until(Goal.End, link, whole)? => done }
+            step.name == "run" {
+                control(first, false)? => limit
+                true => isRunning!
+                isRunning! and not self.isEnded
+                    -> while { self -> step(link, limit)? => isRunning! }
+            }
+            step.name == "work" { work(first)? }
+            step.name == "note" { say("note $(step.rest)") }
+            step.name == "active" { say("active $(link -> active)") }
+            step.name == "late" { self -> late(link)? }
+            step.name == "interrupt" { self -> interrupt(link)? }
+            step.name == "again" {
+                link -> next(whole) => result
+                result -> when {
+                    Ok(_) { say("again event") }
+                    Err(error) { report("again", error) }
+                }
+            }
+            step.name == "shutdown" {
+                control(first, false)? => limit
+                link -> shutdown(limit.deadline) => result
+                result -> when {
+                    Ok {}
+                    Err(error) { report("shutdown", error) }
+                }
+            }
+            else { self -> performOne(step, link, whole)? => done }
+        }
+        Result<Bool, Text>.Ok(true)
+    }
+
+    # A call with a deadline in the past.
+    late: mut self, link: mut http3.Client -> Result<Unit, Text> uses Console, Network, Random, Clock {
+        control(0, false)? => limit
+        link -> next(limit) => result
+        result -> when {
+            Ok(event) {
+                say("late true")
+                self -> handle(event, link)
+            }
+            Err(error) => error -> when {
+                TimedOut { say("late false") }
+                else { report("late", error) }
+            }
+        }
+        Result<Unit, Text>.Ok
+    }
+
+    # A call that was cancelled before.
+    interrupt: mut self, link: mut http3.Client -> Result<Unit, Text> uses Console, Network, Random, Clock {
+        control(5_000, true)? => limit
+        link -> next(limit) => result
+        result -> when {
+            Ok(event) {
+                say("next event")
+                self -> handle(event, link)
+            }
+            Err(error) { report("next", error) }
+        }
+        Result<Unit, Text>.Ok
+    }
+}
+
+# Does the script and returns whether it came to its end.
+follow script: Text, settings: Settings, link: mut http3.Client, whole: quic.Control -> Bool uses Console, Network, Random, Clock {
+    [Start; ~] => starts
+    [Job; ~] => jobs
+    [sha256.Hasher; ~] => hashers
+    [Line; ~] => lines
+    [UInt8; ~] => encoded
+    State {
+        starts: starts
+        jobs: jobs
+        hashers: hashers
+        lines: lines
+        nextField: 0
+        created: 0
+        readSize: 65_536
+        readsOnce: false
+        encoded: encoded
+        isBusy: false
+        wasBusy: false
+        isOpenable: false
+        isLeaving: false
+        isEnded: false
+        gates: 0
+        gateEnd: whole.deadline
+        unbegun: 0
+        complete: 0
+        lost: 0
+        total: 0
+        busy: settings.busy
+        poll: settings.poll
+        zero: settings.zero
+    } => state!
+    script => rest!
+    (rest! -> len) > 0 -> while {
+        find(rest!, 10) => end
+        rest! -> slice(0, end) => line
+        after(rest!, end) => rest!
+        Step { name: wordAt(line, 0), rest: restAt(line, 1) } => step
+        step.name == "close" -> if { true -> return }
+        (line -> len) > 0 -> if {
+            state! -> perform(step, link, whole) => result
+            result -> when {
+                Ok(_) {}
+                Err(reason) {
+                    # An empty reason was printed where it was found.
+                    (reason -> len) > 0 -> if { say("failed $reason") }
+                    false -> return
+                }
+            }
+        }
+    }
+    true
+}
+
+# An empty text as the error was printed where it was found.
+openClient settings: Settings -> Result<http3.Client, Text> uses Console, File, Network, Random, Clock {
+    verification(settings)? => verifier
+    http3.options(peerOf(settings), verifier) => usual
+    adapted(usual, settings) => options
+    control(settings.budget, false)? => budget
+    options -> connect(budget) => connected
+    connected -> when {
+        Ok(link) { Result<http3.Client, Text>.Ok(link) }
+        Err(error) {
+            report("failed", error)
+            Result<http3.Client, Text>.Err("")
+        }
+    }
+}
+
+run settings: Settings -> Bool uses Console, File, Network, Random, Clock {
+    control(settings.seconds * 1_000, false) -> when {
+        Ok(value) { value }
+        Err(_) { false -> return }
+    } => whole
+    openClient(settings) -> when {
+        Ok(value) { value }
+        Err(reason) {
+            (reason -> len) > 0 -> if { say("failed $reason") }
+            false -> return
+        }
+    } => link!
+    (link! -> version) == 1 -> if { 1 } else { 2 } => version
+    say("connected $version")
+    "script.txt" -> file.mapText => script
+    follow(script -> slice(0, script -> len), settings, link!, whole) => isDone
+    link! -> close
+    isDone
+}
+
+main {
+    readSettings() -> when {
+        Some(settings) {
+            run(settings) -> if { say("done") } else { process.exit(1) }
+        }
+        None {
+            say("failed arguments")
+            process.exit(1)
+        }
+    }
+}

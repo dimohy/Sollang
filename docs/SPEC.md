@@ -5222,6 +5222,93 @@ belong to the framing or the connection. A request has its host in :authority, s
 writer also refuses Host. `response` writes a status from 100 to 599 but 101 and tells
 through its disposition whether content follows.
 
+## HTTP/3 Client
+
+`std.net.http.http3.client` sends many requests at the same time over one QUIC
+connection of its own. `options(peer, verifier)` returns `Options` for the server at a
+numeric endpoint. `verifier` names the host that the certificate has to prove, and
+`Options.connect(control)` returns a `Client` once the QUIC client has completed the
+handshake with the application protocol `h3`. `authority` is what the requests name as
+their server: empty means the verified host with the port of `peer`, unless that is 443,
+and any other host is refused, because its certificate was not checked. `InvalidOptions`
+also stands for less than three unidirectional streams or any bidirectional stream of
+the server, a stream window below 1,024 octets, a window of the connection that is
+smaller than that of a stream, and a `maxStreams` below 1. A server that does not speak
+`h3` gives the error `Closed` with the transport code 0x178. The client looks up no
+names, keeps no pool, follows no redirects and repeats no request. For a server that
+does not answer over UDP the caller goes on with another client. There is no dynamic
+table for fields, push, extended CONNECT, datagram, 0-RTT or priority among the
+requests.
+
+`request(method, target, contentLength)` starts the head of a request and
+`tunnel(target)` that of a CONNECT request. `RequestWriter.field` adds fields, and
+`finish` returns the head. `send(head, content)` takes a complete request and copies its
+content, so large content belongs into `write`. `begin(head)` takes a request whose
+content follows with `write`; it ends with `finish` or `finishWith`, which every such
+request needs, whether its response has come or not. All of them return at once, and
+nothing leaves before the next call of `next`. `Busy` means that the server or
+`maxStreams` permits no further request now, and an `Openable` event follows. `Leaving`
+means that no request begins on this connection any more. `Unwanted` from `write` or
+`finish` means that the server wants no more content; its response still arrives.
+`HeadTooLarge` stands for a head above the limit that the server has announced, and
+`WrongLength` for content of another length than the head declares. A refused call
+changes nothing.
+
+`next(control)` serves the connection and returns the next `Event`; no other call waits
+or uses the socket. `TimedOut`, `Cancelled`, `Deadline` and `Socket` leave the client
+usable, and a deadline in the past makes one round without waiting. `Interim` has a
+response with a status from 100 to 199, after which another one follows, and `Reply` the
+response itself. `read` returns its content for every method and status, so the program
+reads each response until `End` or gives the request up with `cancel(id, code)`, after
+which no event of this request comes. After `Pending`, and after `Data` when there is
+more, a `Readable` event follows, so the program can read once or as often as it wants
+for each event. `trailers` returns the trailer section after `End`, once, until the next
+call of `next`. `Stopped` is the last event and has the reason. A program that reads at
+`Reply` and once for each `Readable` has got every complete response before it, whoever
+has ended the connection, and what is left of any response can still be read afterwards.
+Every later call of `next` returns the same ending as `Error.Closed`.
+
+A request that ends early makes one `Cancelled` event, its last one. The cause
+`Unprocessed` says that the server has not processed the request, so any method may be
+sent again over another connection. After `Disconnected` the server may have processed
+it. `Reset` has the error code of the server; 272 asks for HTTP/1.1 instead. `Malformed`
+stands for a response that breaks a rule of HTTP, and what was read of it must not be
+used. It ends only its own request, unless RFC 9114 or RFC 9204 demand the end of the
+connection. `TooLarge` stands for a head or trailer section above the limits in
+`fields`, for more than `maxInterim` interim responses, or for interim responses whose
+heads are larger than `fields.maxSectionBytes` together. `GoAway` tells that the server
+takes no more requests. Those that it has begun go on, and the others end as
+`Unprocessed`. The connection ends after the last of them. A response to a request of
+which nothing has left ends the connection with H3_GENERAL_PROTOCOL_ERROR, and a server
+that sends more than 4,096 elements without an effect, counted as those of a client,
+ends it with H3_EXCESSIVE_LOAD. An `Openable` comes only when a request can begin: the
+server permits another one, and fewer than `maxStreams` are open.
+
+`maxStreams` is the number of requests at the same time, 100 by default. At first the
+window of the connection has room for `maxStreams` times the window of a stream, about
+26 MB with the defaults, so a response that the program does not read stops no other
+one. A program that changes one of these numbers has to provide for that again. The
+windows do not grow: a response arrives with at most 262,144 octets in one round trip by
+default.
+
+`stallTimeout`, 60 seconds by default, limits how long a request waits for the server:
+for it to acknowledge more of the request, and after that for the response and for each
+further piece of content that the program wants. The end is `Stalled`. The time that the
+program needs does not count, nor does the time in which the server sends or takes at
+least ten octets a second of other requests, or can send nothing because the program
+does not read. So a program that needs a limit for one silent request beside busy ones,
+or for a whole request, cancels it by its own clock. The transport tells what the server
+has taken only in steps that can be larger than 100,000 octets, so a short time also
+ends slow uploads that still move. The same time limits the wait for the last
+acknowledgment after `GoAway` or `shutdown`. A tunnel has no such limit, and zero means
+none at all. While a request is open the client keeps the connection alive with PING
+frames.
+
+`shutdown(deadline)` begins no more requests, sends GOAWAY and ends the connection when
+the open requests are over and the server has acknowledged everything, at the latest at
+the deadline. `close()` ends the connection at once with H3_NO_ERROR and closes the
+socket. What the server has not acknowledged can be lost then, also the end of a
+request.
 
 ## HTTP/1.1 Client Connection Pool
 

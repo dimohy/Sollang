@@ -1,0 +1,109 @@
+{
+  "$schema": "network-protocol.schema.json",
+  "version": 1,
+  "contract": "http3-client",
+  "modules": [
+    {
+      "module": "std.net.http.http3.client",
+      "source": "stdlib/std/net/http/http3/client.slg",
+      "surfaces": [
+        "Options",
+        "RequestId",
+        "Reply",
+        "Cause",
+        "Cancellation",
+        "Event",
+        "ReadResult",
+        "Refusal",
+        "Client",
+        "options",
+        "Options.connect",
+        "RequestId.isSame",
+        "trailerSection",
+        "Client.localEndpoint",
+        "Client.remoteEndpoint",
+        "Client.version",
+        "Client.active",
+        "Client.request",
+        "Client.tunnel",
+        "Client.begin",
+        "Client.send",
+        "Client.write",
+        "Client.finish",
+        "Client.finishWith",
+        "Client.read",
+        "Client.trailers",
+        "Client.cancel",
+        "Client.next",
+        "Client.shutdown",
+        "Client.close"
+      ]
+    }
+  ],
+  "probes": [
+    {
+      "runner": "scripts/probes/http3-client/run.py",
+      "programs": [
+        "scripts/probes/http3-client/client.slg"
+      ]
+    },
+    {
+      "expected": "scripts/probes/http3-frame/verify.stdout.txt",
+      "programs": [
+        "scripts/probes/http3-frame/verify.slg"
+      ]
+    },
+    {
+      "expected": "scripts/probes/http3-message/verify.stdout.txt",
+      "programs": [
+        "scripts/probes/http3-message/verify.slg"
+      ]
+    },
+    {
+      "expected": "scripts/probes/http3-exchange/verify.stdout.txt",
+      "programs": [
+        "scripts/probes/http3-exchange/verify.slg"
+      ]
+    }
+  ],
+  "officialReferences": [
+    "https://www.rfc-editor.org/rfc/rfc9114",
+    "https://www.rfc-editor.org/rfc/rfc9204",
+    "https://www.rfc-editor.org/rfc/rfc9110",
+    "https://www.rfc-editor.org/rfc/rfc9000",
+    "https://www.rfc-editor.org/rfc/rfc9001",
+    "https://www.rfc-editor.org/rfc/rfc9002"
+  ],
+  "invariants": [
+    "connect returns a client only after the server has proven the host of the options with a certificate and has chosen h3",
+    "requests name only the verified host as their server",
+    "only connect and next wait, and only connect, next and close use the socket",
+    "a deadline, a cancellation or a socket error of next leaves the client usable",
+    "a refused call changes nothing",
+    "a name of a request may outlive it and then does no harm",
+    "a request that is not complete makes one Cancelled event as its last one, unless the program has given it up",
+    "the cause Unprocessed is given only for a request that the server has not processed, and no request is repeated",
+    "a malformed response ends only its own request unless RFC 9114 or RFC 9204 demand more",
+    "a complete response is never lost, whether the program reads it late, the server sends an error after it or the connection ends",
+    "a program that calls read once for each event gets every complete response before Stopped, the last event",
+    "with the windows of the options a response that the program does not read stops no other one",
+    "a request waits for its server no longer than stallTimeout, and neither the time of the program nor that of other requests that go on by ten octets a second counts",
+    "a server can make the client hold no more than the configured windows, send buffers, requests, field sections and interim responses",
+    "a server that sends more than 4096 elements without an effect in a row loses the connection with H3_EXCESSIVE_LOAD, and one stream cancellation for each request is none of them",
+    "an Openable event comes only when a request can begin",
+    "a response to a request of which nothing has left ends the connection",
+    "after GOAWAY the requests that the server has begun go on, and the connection ends after the last of them",
+    "shutdown completes the requests that have begun, begins no others and ends with Stopped"
+  ],
+  "unsupported": [
+    "server push",
+    "a dynamic table for QPACK",
+    "extended CONNECT and datagrams",
+    "priorities among the requests of a connection",
+    "0-RTT data and session resumption",
+    "one wait for several connections",
+    "one interface for the requests of HTTP/1.1, HTTP/2 and HTTP/3",
+    "finding a server with Alt-Svc or HTTPS records of DNS, and changing to another version of HTTP",
+    "connections in a pool, redirects, decompression and repeated requests by the client itself"
+  ]
+}
