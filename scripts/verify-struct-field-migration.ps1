@@ -129,6 +129,20 @@ $expectedPrivateFields = [ordered]@{
     'examples/regression/diagnostics/sample/2063-associated_member.slg' = 1
     # Only the checked plan compiler/evaluator may mutate instruction topology or slots.
     'selfhost/semantic/constant_expressions.slg' = 2
+    # QUIC keys, packet numbers, ranges, stream and loss state, identifiers and
+    # paths change only together, by received packets, sent packets and time.
+    'stdlib/std/net/quic/client.slg' = 12
+    'stdlib/std/net/quic/core.slg' = 65
+    'stdlib/std/net/quic/identifiers.slg' = 17
+    'stdlib/std/net/quic/initiator.slg' = 4
+    'stdlib/std/net/quic/paths.slg' = 3
+    'stdlib/std/net/quic/protector.slg' = 16
+    'stdlib/std/net/quic/ranges.slg' = 3
+    'stdlib/std/net/quic/receive_buffer.slg' = 7
+    'stdlib/std/net/quic/recovery.slg' = 12
+    'stdlib/std/net/quic/send_buffer.slg' = 9
+    'stdlib/std/net/quic/server.slg' = 26
+    'stdlib/std/net/quic/streams.slg' = 8
     'stdlib/std/net/quic/transport_parameters.slg' = 1
     # HMAC owns both hash states; callers use update/finish without replacing them.
     'stdlib/std/crypto/hmac_sha256.slg' = 2
@@ -139,40 +153,64 @@ $expectedPrivateFields = [ordered]@{
     'stdlib/std/crypto/p256.slg' = 3
     'stdlib/std/crypto/rsa.slg' = 6
     # DER ranges refer to the parsed certificate. Trust anchors are owned by the store.
-    'stdlib/std/crypto/x509.slg' = 19
+    'stdlib/std/crypto/x509.slg' = 20
     # Pool membership, origin, pending writes, framing and decoder limits belong
     # to the HTTP state machines. Authority offsets refer to the checked head.
-    'stdlib/std/net/http/client.slg' = 25
+    'stdlib/std/net/http/body.slg' = @('BodyDecoder.failure')
+    'stdlib/std/net/http/client.slg' = 28
     'stdlib/std/net/http/content.slg' = 5
-    'stdlib/std/net/http/request.slg' = 2
+    'stdlib/std/net/http/negotiated_server.slg' = @('Server.service', 'Server.http1', 'Server.http2')
+    'stdlib/std/net/http/request.slg' = 3
+    'stdlib/std/net/http/secure.slg' = 26
+    'stdlib/std/net/http/secure_server.slg' = 38
+    # Request identities are opaque, so that a caller cannot name a request that
+    # it did not start. Streams, windows, header tables and frames in progress
+    # follow the peer's frames.
+    'stdlib/std/net/http/http2.slg' = @('RequestId.name', 'Server.link')
+    'stdlib/std/net/http/http2/client.slg' = @('RequestId.name', 'Client.link', 'Client.authority')
+    'stdlib/std/net/http/http2/connection.slg' = 16
+    'stdlib/std/net/http/http2/core.slg' = 63
+    'stdlib/std/net/http/http2/hpack.slg' = 8
+    'stdlib/std/net/http/http3.slg' = 24
+    'stdlib/std/net/http/http3/client.slg' = 32
+    'stdlib/std/net/http/http3/exchange.slg' = 6
+    'stdlib/std/net/http/http3/frame.slg' = 25
+    'stdlib/std/net/http/http3/message.slg' = 21
+    'stdlib/std/net/http/http3/qpack.slg' = @('Section.starts')
     'stdlib/std/compress.slg' = @('DecodeMeter.ratio', 'DecodeMeter.remaining')
     'stdlib/std/compress/brotli.slg' = @('Decoder.work')
+    'stdlib/std/compress/brotli/command.slg' = @('Distances.fourth', 'Distances.third', 'Distances.second', 'Distances.last')
     'stdlib/std/compress/zstd.slg' = @('Decoder.seed', 'Decoder.work')
-    'stdlib/std/net/http/response.slg' = @('ChunkedWriter.writer', 'ChunkedHead.head')
+    'stdlib/std/net/http/response.slg' = @('ResponseWriter.includeConnectionUpgrade', 'ChunkedWriter.writer', 'ChunkedHead.head')
     'stdlib/std/net/http/server.slg' = @(
         'ChunkedStream.sender', 'ChunkedStream.remainingBytes', 'ChunkedStream.remainingChunks', 'ChunkedStream.line',
-        'ResponseStream.request', 'ResponseStream.mode', 'ResponseStream.remainingBytes', 'Drain.deadline'
+        'ResponseStream.request', 'ResponseStream.mode', 'ResponseStream.remainingBytes', 'Drain.deadline',
+        'RequestBody.refusal', 'RequestBody.answered', 'RequestBody.awaitsContinue'
     )
     # The handshake owns the authenticated leaf, offers, transcript, framing
     # cursor and traffic secrets. Record protection advances its own sequence.
     'stdlib/std/net/tls/auth.slg' = 1
-    'stdlib/std/net/tls/client.slg' = 25
+    'stdlib/std/net/tls/client.slg' = 28
     'stdlib/std/net/tls/framing.slg' = 7
     'stdlib/std/net/tls/hello.slg' = 4
     'stdlib/std/net/tls/key_share.slg' = 1
     'stdlib/std/net/tls/keys.slg' = 2
     'stdlib/std/net/tls/record.slg' = 5
+    'stdlib/std/net/tls/server.slg' = 19
+    # Unread and unsent octets, key updates and the end of the transport stay in order.
+    'stdlib/std/net/tls/stream.slg' = 18
     # Decimal precision, scale and rounding must agree with the validated units.
     # Object schemas keep their checked field set and unknown-member policy.
     'stdlib/std/text/json.slg' = 6
     'stdlib/std/text/json/schema.slg' = 2
     # GZIP codec, encoder, framed decoder, and raw DEFLATE decoder fields are
     # validated streaming state; callers use checked factories and write/finish.
-    'stdlib/std/compress/gzip.slg' = 51
+    'stdlib/std/compress/gzip.slg' = 54
     # ZIP codec limits plus affine stored/DEFLATE decoder and writer header,
     # payload, checksum, directory, phase, and failure state are mutated only by
     # checked instance construction, write, entry-finalization, and consuming finish.
-    'stdlib/std/archive/zip.slg' = 41
+    'stdlib/std/archive/zip.slg' = 52
+    'stdlib/std/archive/zip/directory.slg' = @('Archive.bytes', 'Archive.members', 'Archive.ratio', 'Archive.wide')
     # Binary reader/writer order, cursor, ceiling, and produced count advance
     # only through checked factories and instance operations.
     'stdlib/std/encoding/binary.slg' = 5
