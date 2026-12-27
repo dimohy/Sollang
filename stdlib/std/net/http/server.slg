@@ -4,6 +4,7 @@ import std.net as net
 import std.net.http as http
 import std.net.http.body as body
 import std.net.http.error as errors
+import std.net.http.request as requests
 import std.net.http.response as response
 import std.net.http.server as model
 import std.net.socket as socket
@@ -73,6 +74,10 @@ public struct RequestBody {
     public input: [UInt8; ~]
     public inputCursor: UIntSize
     public decoder: body.BodyDecoder
+    # Why the content is refused, and whether the client has been told.
+    refusal: Option<http.Error>
+    answered: Bool
+    awaitsContinue: Bool
 }
 
 httpError kind: errors.Kind, offset: UIntSize -> Error {
@@ -84,6 +89,174 @@ socketSuccess outcome: Result<Unit, socket.SocketError> -> Result<Unit, Error> =
     Ok(_) { Result<Unit, Error>.Ok }
 }
 
+drainSuccess outcome: Result<Unit, socket.SocketError> -> Result<Unit, DrainError> => outcome -> when {
+    Err(error) { Result<Unit, DrainError>.Err(model.DrainError.Socket(error)) }
+    Ok(_) { Result<Unit, DrainError>.Ok }
+}
+
+succeeded outcome: Result<Unit, socket.SocketError> -> Bool => outcome -> when {
+    Ok(_) { true }
+    Err(_) { false }
+}
+
+# The most pauses of ten milliseconds that a client gets to end a connection.
+closingPauses: -> Int => 100
+
+# Stops sending and discards what the client still sends. Closing a socket with
+# unread input resets the connection, and the reset can take the end of the
+# answer with it (RFC 9112 section 9.6). The client has `pauses` of ten
+# milliseconds to close, and `longest` as soon as more input arrives, of which at
+# most 1 MiB is read.
+endSending transport: ref socket.TcpStream, pauses: Int, longest: Int -> Unit uses Network {
+    succeeded(transport -> shutdown(socket.ShutdownDirection.Send))
+        -> unless { return }
+    time.milliseconds(0) -> when {
+        Err(_) { return }
+        Ok(value) { value }
+    } => immediately
+    time.milliseconds(10) -> when {
+        Err(_) { return }
+        Ok(value) { value }
+    } => pause
+    [UInt8; ~] => input!
+    pauses => remaining!
+    longest - pauses => extension!
+    1_048_576 => allowance!
+    allowance! > 0 -> while {
+        transport -> poll(socket.PollMode.Read, Option<time.Duration>.Some(immediately)) -> when {
+            Err(_) { return }
+            Ok(value) { value }
+        } => readable
+        readable -> if {
+            (input! -> capacity) == 0 -> if { input! -> reserve(16_384) }
+            transport -> receiveInto(input!) -> when {
+                Err(_) { return }
+                Ok(count) {
+                    count == 0 -> if { return }
+                    # The fixed part bounds the number of small receives too.
+                    allowance! - Int(count) - 256 => allowance!
+                    remaining! + extension! => remaining!
+                    0 => extension!
+                }
+            }
+        } else {
+            remaining! > 0 -> unless { return }
+            remaining! - 1 => remaining!
+            # Input does not end this wait, so the pauses bound the time.
+            transport -> poll(socket.PollMode.Error, Option<time.Duration>.Some(pause)) -> when {
+                Err(_) { false }
+                Ok(_) { true }
+            } -> unless { return }
+        }
+    }
+}
+
+appendText bytes: mut [UInt8; ~], text: Text -> Unit {
+    UIntSize(0) => index!
+    index! < (text -> len) -> while {
+        bytes -> push(text -> byte(index!))
+        index! + 1 => index!
+    }
+}
+
+# Sends a head that the library itself writes, with complete lines in `fields`.
+sendHead transport: ref socket.TcpStream, status: Text, fields: Text -> Result<Unit, socket.SocketError> uses Network {
+    [UInt8; ~] => bytes!
+    appendText(bytes!, "HTTP/1.1 ")
+    appendText(bytes!, status)
+    appendText(bytes!, "\r\n")
+    appendText(bytes!, fields)
+    appendText(bytes!, "\r\n")
+    transport -> sendAll(bytes!)
+}
+
+# The status of the answer to a request that no handler can get.
+refusalStatus kind: errors.Kind -> Text => kind -> when {
+    BodyLimitExceeded { "413 Content Too Large" }
+    StartLineLimitExceeded { "414 URI Too Long" }
+    HeadLimitExceeded { "431 Request Header Fields Too Large" }
+    FieldCountLimitExceeded { "431 Request Header Fields Too Large" }
+    FieldNameLimitExceeded { "431 Request Header Fields Too Large" }
+    FieldValueLimitExceeded { "431 Request Header Fields Too Large" }
+    TrailerLimitExceeded { "431 Request Header Fields Too Large" }
+    else { "400 Bad Request" }
+}
+
+# Tells the client why its request is refused and ends the connection in stages.
+# A client that does not read its earlier responses gets no answer, because
+# sending one could wait for it without a limit.
+sendRefusal transport: ref socket.TcpStream, kind: errors.Kind -> Unit uses Network {
+    time.milliseconds(0) -> when {
+        Err(_) { return }
+        Ok(value) { value }
+    } => immediately
+    transport -> poll(socket.PollMode.Write, Option<time.Duration>.Some(immediately)) -> when {
+        Err(_) { return }
+        Ok(value) { value }
+    } => writable
+    writable -> unless { return }
+    succeeded(sendHead(transport, refusalStatus(kind), "Content-Length: 0\r\nConnection: close\r\n"))
+        -> if { endSending(transport, closingPauses(), closingPauses()) }
+}
+
+# Whether a request line ends within the head limit. An empty line before it does
+# not count, and no request line is shorter than two bytes.
+holdsRequestLine connection: ref Connection -> Bool {
+    connection.cursor + UIntSize(connection.maxHeadBytes) => limit
+    limit < UIntSize(connection.bytes -> len) -> if { limit } else { UIntSize(connection.bytes -> len) } => end
+    connection.cursor + 2 => index!
+    index! < end -> while {
+        connection.bytes[Int(index!)] == '\n' -> if { true -> return }
+        index! + 1 => index!
+    }
+    false
+}
+
+# Answers a head that is not well-formed or exceeds a limit, and closes.
+refuseHead connection: move Connection, error: http.Error -> Result<Request, Error> uses Network {
+    error.kind -> when {
+        HeadLimitExceeded { connection -> holdsRequestLine }
+        else { true }
+    } => hasRequestLine
+    hasRequestLine -> if { error.kind } else { errors.Kind.StartLineLimitExceeded } => kind
+    sendRefusal(connection.transport, kind)
+    connection -> close
+    Result<Request, Error>.Err(model.Error.Http(error))
+}
+
+# The framing that a head announces, within the widest limits that a body can have.
+announcedBody head: ref http.RequestHead -> Result<body.BodyPlan, http.Error> {
+    body.BodyPolicy {
+        limits: body.BodyLimits {
+            maxEncodedBytes: 2_147_483_647
+            maxDecodedBytes: 2_147_483_647
+            maxChunkLineBytes: 1
+            maxTrailerBytes: 2
+            maxTrailerFields: 0
+        }
+    } => policy
+    policy -> request(head)
+}
+
+# A server has to answer 400 when a request has no valid Host or its content has
+# no certain end (RFC 9112 sections 3.2 and 6.3), whatever a handler would do.
+validateRequest head: ref http.RequestHead -> Result<Unit, http.Error> {
+    head -> requests.validateHost?
+    announcedBody(head)? => plan
+    Result<Unit, http.Error>.Ok
+}
+
+admit request: move Request -> Result<Request, Error> uses Network {
+    validateRequest(request.head) -> when {
+        Ok(_) { Result<Request, Error>.Ok(request) }
+        Err(error) {
+            sendRefusal(request.transport, error.kind)
+            request -> closeRequest
+            Result<Request, Error>.Err(model.Error.Http(error))
+        }
+    }
+}
+
 # Reads a head whose unparsed bytes begin at index zero. Split receives append
 # directly into one bounded owner; no intermediate encoded-input copy exists.
 readFresh connection: move Connection -> Result<Request, Error> uses Network {
@@ -92,7 +265,7 @@ readFresh connection: move Connection -> Result<Request, Error> uses Network {
         state!.parser -> parseRequestBytes(state!.bytes) -> when {
             Ok(head) {
                 head.bodyStart => bodyCursor
-                Result<Request, Error>.Ok(Request {
+                Request {
                     transport: state!.transport
                     parser: state!.parser
                     maxHeadBytes: state!.maxHeadBytes
@@ -102,13 +275,14 @@ readFresh connection: move Connection -> Result<Request, Error> uses Network {
                     input: [UInt8; ~]
                     inputCursor: 0
                     bodyComplete: false
-                }) -> return
+                } -> admit -> return
             }
             Err(error) => error.kind -> when {
                 UnexpectedEnd {
                     UIntSize(state!.bytes -> len) >= UIntSize(state!.maxHeadBytes)
                         -> if {
-                            Result<Request, Error>.Err(httpError(errors.Kind.HeadLimitExceeded, UIntSize(state!.maxHeadBytes))) -> return
+                            http.Error { kind: errors.Kind.HeadLimitExceeded, offset: UIntSize(state!.maxHeadBytes) } => limited
+                            state! -> refuseHead(limited) -> return
                         }
                     state!.transport -> receiveAppend(state!.bytes) -> when {
                         Err(socketError) {
@@ -121,15 +295,34 @@ readFresh connection: move Connection -> Result<Request, Error> uses Network {
                         }
                     }
                 }
-                else { Result<Request, Error>.Err(model.Error.Http(error)) -> return }
+                else { state! -> refuseHead(error) -> return }
             }
         }
     }
     Result<Request, Error>.Err(model.Error.PeerClosed)
 }
 
+# A connection whose bytes are all consumed and whose buffer can hold a whole
+# head. The buffer of a request body, which a pipelined request may have arrived
+# in, has the capacity that the application chose.
+emptied connection: move Connection -> Connection {
+    (connection.bytes -> capacity) >= connection.maxHeadBytes
+        -> if { connection -> return }
+    [UInt8; ~] => bytes!
+    bytes! -> reserve(connection.maxHeadBytes)
+    Connection {
+        transport: connection.transport
+        parser: connection.parser
+        maxHeadBytes: connection.maxHeadBytes
+        bytes: bytes!
+        cursor: 0
+    }
+}
+
 readEmpty connection: move Connection -> Result<Request, Error> uses Network {
-    connection => state!
+    connection -> emptied => state!
+    # What arrives now replaces the consumed bytes.
+    0 => state!.cursor
     state!.transport -> receiveInto(state!.bytes) -> when {
         Err(error) {
             state! -> close
@@ -154,7 +347,7 @@ readBuffered connection: move Connection -> Result<Request, Error> uses Network 
     parser -> parseRequestBytesRange(state.bytes, cursor, available) -> when {
         Ok(head) {
             head.bodyStart => bodyCursor
-            Result<Request, Error>.Ok(Request {
+            Request {
                 transport: state.transport
                 parser: parser
                 maxHeadBytes: maxHeadBytes
@@ -164,13 +357,13 @@ readBuffered connection: move Connection -> Result<Request, Error> uses Network 
                 input: [UInt8; ~]
                 inputCursor: 0
                 bodyComplete: false
-            }) -> return
+            } -> admit -> return
         }
         Err(error) => error.kind -> when {
             UnexpectedEnd {
                 available >= UIntSize(maxHeadBytes) -> if {
-                    state -> close
-                    Result<Request, Error>.Err(httpError(errors.Kind.HeadLimitExceeded, UIntSize(maxHeadBytes))) -> return
+                    http.Error { kind: errors.Kind.HeadLimitExceeded, offset: UIntSize(maxHeadBytes) } => limited
+                    state -> refuseHead(limited) -> return
                 }
                 [UInt8; ~] => compact!
                 compact! -> reserve(maxHeadBytes)
@@ -188,10 +381,7 @@ readBuffered connection: move Connection -> Result<Request, Error> uses Network 
                 } => compacted
                 compacted -> readFresh -> return
             }
-            else {
-                state -> close
-                Result<Request, Error>.Err(model.Error.Http(error)) -> return
-            }
+            else { state -> refuseHead(error) -> return }
         }
     }
     Result<Request, Error>.Err(model.Error.PeerClosed)
@@ -199,6 +389,40 @@ readBuffered connection: move Connection -> Result<Request, Error> uses Network 
 
 closeRequest request: move Request -> Unit uses Network {
     request.transport -> close
+}
+
+# Whether the client may still be sending content of the request.
+expectsContent request: ref Request -> Bool {
+    request.bodyComplete -> if { false -> return }
+    announcedBody(request.head) -> when {
+        Err(_) { true }
+        Ok(plan) => plan.framing -> when {
+            None { false }
+            ContentLength(length) { length > UIntSize(request.bytes -> len) - request.bodyCursor }
+            else { true }
+        }
+    }
+}
+
+# The pauses that the client gets after the complete response: a few when it has
+# sent more than the request, or when its next request can be on the way, and none
+# when it has announced that this request is the last one.
+pausesAfter request: ref Request -> Int {
+    request -> expectsContent -> if { closingPauses() -> return }
+    UIntSize(request.bytes -> len) > request.bodyCursor or UIntSize(request.input -> len) > request.inputCursor
+        -> if { 10 -> return }
+    request.head -> allowsPersistence -> when {
+        Ok(allowed) { allowed }
+        Err(_) { false }
+    } => persistent
+    persistent -> if { 10 } else { 0 }
+}
+
+# Closes the connection after a complete response.
+closeAnswered request: move Request -> Unit uses Network {
+    request -> pausesAfter => pauses
+    endSending(request.transport, pauses, closingPauses())
+    request -> closeRequest
 }
 
 reuseInitial request: move Request -> ResponseOutcome {
@@ -228,6 +452,12 @@ reuseRequest request: move Request, received: UIntSize -> ResponseOutcome {
         == 0 { request -> reuseInitial }
         else { request -> reuseReceived }
     }
+}
+
+# The status code of a written head, which follows `HTTP/1.1 `.
+statusOf head: ref response.ResponseHead -> Int {
+    (head.bytes -> len) >= 12 -> unless { 0 -> return }
+    Int(head.bytes[9]) * 100 + Int(head.bytes[10]) * 10 + Int(head.bytes[11]) - 111 * Int('0')
 }
 
 impl ServerOptions {
@@ -328,7 +558,8 @@ impl Request {
 
     # Consumes the request into an affine body reader. `receiveBytes` is the
     # exact reusable tail-buffer capacity and must be positive; body limits
-    # remain owned by BodyPolicy/BodyDecoder.
+    # remain owned by BodyPolicy/BodyDecoder. A declared length above them is an
+    # error of the first `readInto`, which can tell the client.
     public openBody: move self, policy: body.BodyPolicy, receiveBytes: Int -> Result<RequestBody, Error> {
         self.bodyComplete -> if {
             Result<RequestBody, Error>.Err(model.Error.BodyAlreadyRead) -> return
@@ -336,28 +567,36 @@ impl Request {
         receiveBytes > 0 -> unless {
             Result<RequestBody, Error>.Err(model.Error.InvalidBodyBufferSize) -> return
         }
+        Option<http.Error>.None => refusal!
         policy -> request(self.head) -> when {
-            Err(error) { Result<RequestBody, Error>.Err(model.Error.Http(error)) -> return }
-            Ok(plan) => plan -> decoder -> when {
-                Err(error) { Result<RequestBody, Error>.Err(model.Error.Http(error)) -> return }
-                Ok(decoder) {
-                    [UInt8; ~] => input!
-                    input! -> reserve(receiveBytes)
-                    Result<RequestBody, Error>.Ok(RequestBody {
-                        transport: self.transport
-                        parser: self.parser
-                        maxHeadBytes: self.maxHeadBytes
-                        bytes: self.bytes
-                        head: self.head
-                        bodyCursor: self.bodyCursor
-                        input: input!
-                        inputCursor: self.inputCursor
-                        decoder: decoder
-                    }) -> return
-                }
+            Ok(plan) { plan }
+            Err(error) {
+                Option<http.Error>.Some(error) => refusal!
+                body.BodyPlan { framing: body.BodyFraming.Chunked, limits: policy.limits }
             }
-        }
-        Result<RequestBody, Error>.Err(model.Error.InvalidBodyBufferSize)
+        } => plan
+        plan -> decoder -> when {
+            Err(error) { Result<RequestBody, Error>.Err(model.Error.Http(error)) -> return }
+            Ok(decoder) { decoder }
+        } => decoder
+        # RFC 9110 section 10.1.1: once content has arrived the client is not waiting.
+        self.bodyCursor == UIntSize(self.bytes -> len) and (self.head -> expectsContinue) => awaitsContinue
+        [UInt8; ~] => input!
+        input! -> reserve(receiveBytes)
+        Result<RequestBody, Error>.Ok(RequestBody {
+            transport: self.transport
+            parser: self.parser
+            maxHeadBytes: self.maxHeadBytes
+            bytes: self.bytes
+            head: self.head
+            bodyCursor: self.bodyCursor
+            input: input!
+            inputCursor: self.inputCursor
+            decoder: decoder
+            refusal: refusal!
+            answered: false
+            awaitsContinue: awaitsContinue
+        })
     }
 
     # Counts bytes after the completed body without copying or exposing a
@@ -369,18 +608,26 @@ impl Request {
         initial + received
     }
 
-    validateReuse: self, mode: response.ConnectionMode -> Result<Unit, Error> {
+    # Checks that the response may start in `mode` and returns the mode that the
+    # connection then has: the request can also end it, as an HTTP/1.0 request
+    # with a transfer coding or a `close` option does.
+    validateReuse: self, mode: response.ConnectionMode -> Result<response.ConnectionMode, Error> {
         mode -> when {
             Persistent {
                 self.bodyComplete -> unless {
-                    Result<Unit, Error>.Err(model.Error.BodyNotComplete) -> return
+                    Result<response.ConnectionMode, Error>.Err(model.Error.BodyNotComplete) -> return
                 }
                 self.bodyCursor < UIntSize(self.bytes -> len) and self.inputCursor < UIntSize(self.input -> len)
-                    -> if { Result<Unit, Error>.Err(model.Error.DiscontiguousLeftover) -> return }
+                    -> if { Result<response.ConnectionMode, Error>.Err(model.Error.DiscontiguousLeftover) -> return }
             }
-            Close { }
+            Close { Result<response.ConnectionMode, Error>.Ok(response.ConnectionMode.Close) -> return }
         }
-        Result<Unit, Error>.Ok
+        self.head -> allowsPersistence -> when {
+            Ok(allowed) { allowed }
+            Err(_) { false }
+        } => persistent
+        persistent -> if { response.ConnectionMode.Persistent } else { response.ConnectionMode.Close } => effective
+        Result<response.ConnectionMode, Error>.Ok(effective)
     }
 
     public beginChunked: move self, head: move response.ChunkedHead, maxBodyBytes: UIntSize, maxChunks: UIntSize -> Result<ChunkedStream, Error> uses Network {
@@ -388,23 +635,53 @@ impl Request {
             Result<ChunkedStream, Error>.Err(httpError(errors.Kind.ResponseBodyNotAllowed, 0)) -> return
         }
         head -> connection => connection
-        self -> validateReuse(connection)?
+        self -> validateReuse(connection)? => mode
         head -> intoBytes => headBytes
         [UInt8; ~] => line!
         line! -> reserve(18)
         self.transport -> sendAll(headBytes) -> socketSuccess?
         Result<ChunkedStream, Error>.Ok(ChunkedStream {
-            sender: ResponseStream { request: self, mode: connection, remainingBytes: 0 }
+            sender: ResponseStream { request: self, mode: mode, remainingBytes: 0 }
             remainingBytes: maxBodyBytes
             remainingChunks: maxChunks
             line: line!
         })
     }
 
+    # Checks that the head can be the final response to this request, whatever
+    # method it was built for. A 1xx response only announces the final one, a
+    # successful response to CONNECT opens a tunnel, and only the response to HEAD
+    # and a 304 state the length of content that does not follow (RFC 9110
+    # sections 15.2, 9.3.6 and 8.6).
+    validateAnswer: self, head: ref response.ResponseHead -> Result<Unit, Error> {
+        self.head -> methodText => method
+        head -> statusOf => status
+        status >= 100 and status < 200 -> if {
+            Result<Unit, Error>.Err(httpError(errors.Kind.InvalidStatus, 0)) -> return
+        }
+        method == "CONNECT" and status >= 200 and status < 300
+            -> if {
+                Result<Unit, Error>.Err(model.Error.TunnelUnavailable) -> return
+            }
+        head.bodyLength > 0 -> unless { Result<Unit, Error>.Ok -> return }
+        method == "HEAD" or status == 304 => lengthOnly
+        head.bodyDisposition -> when {
+            Send => lengthOnly -> if {
+                Result<Unit, Error>.Err(httpError(errors.Kind.ResponseBodyNotAllowed, 0)) -> return
+            }
+            Suppress => lengthOnly -> unless {
+                Result<Unit, Error>.Err(model.Error.BodyLengthMismatch) -> return
+            }
+            Tunnel { }
+        }
+        Result<Unit, Error>.Ok
+    }
+
     # Validate before sending the first byte. A suppressed body carries no
     # payload even when the head advertises a representation length.
     startResponse: move self, head: move response.ResponseHead, supplied: Option<UIntSize> -> Result<ResponseStream, Error> uses Network {
-        self -> validateReuse(head.connection)?
+        self -> validateAnswer(head)?
+        self -> validateReuse(head.connection)? => mode
         head.bodyDisposition -> when {
             Send {
                 supplied -> when {
@@ -418,12 +695,11 @@ impl Request {
             Suppress { UIntSize(0) }
             Tunnel { Result<ResponseStream, Error>.Err(model.Error.TunnelUnavailable) -> return }
         } => count
-        head.connection => connection
         head -> intoBytes => headBytes
         self.transport -> sendAll(headBytes) -> socketSuccess?
         Result<ResponseStream, Error>.Ok(ResponseStream {
             request: self
-            mode: connection
+            mode: mode
             remainingBytes: count
         })
     }
@@ -477,7 +753,7 @@ impl ResponseStream {
         }
         self.mode -> when {
             Close {
-                self.request -> closeRequest
+                self.request -> closeAnswered
                 Result<ResponseOutcome, Error>.Ok(model.ResponseOutcome.Closed) -> return
             }
             Persistent {
@@ -564,6 +840,11 @@ impl ChunkedStream {
         self.sender => pending
         pending -> abort
     }
+
+    endWithin: move self, drain: Drain -> Unit uses Network, Clock {
+        self.sender => complete
+        drain -> end(complete)
+    }
 }
 
 public enum DrainError {
@@ -589,14 +870,13 @@ impl Drain {
         UIntSize(0) => offset!
         offset! < length -> while {
             self -> remaining? => delay
-            transport -> setWriteTimeout(Option<time.Duration>.Some(delay)) -> when {
-                Err(error) { Result<Unit, DrainError>.Err(model.DrainError.Socket(error)) -> return }
-                Ok(_) { }
-            }
+            drainSuccess(transport -> setWriteTimeout(Option<time.Duration>.Some(delay)))?
             length - offset! => pending
             pending > 1_048_576 -> if { UIntSize(1_048_576) } else { pending } => count
             transport -> sendRange(bytes, offset!, count) -> when {
                 Err(error) => error.kind -> when {
+                    # Linux ends a timed call when the process is stopped and resumed.
+                    Interrupted {}
                     TimedOut { Result<Unit, DrainError>.Err(model.DrainError.TimedOut) -> return }
                     WouldBlock => self -> remaining -> when {
                         Err(issue) { Result<Unit, DrainError>.Err(issue) -> return }
@@ -618,18 +898,29 @@ impl Drain {
         Result<Unit, DrainError>.Ok
     }
 
+    # Ends a connection whose message is complete. The client gets waits for about
+    # a tenth of the time that is left, so the other responses keep theirs.
+    end: self, sender: move ResponseStream -> Unit uses Network, Clock {
+        self -> remaining -> when {
+            Ok(delay) { (delay -> asMilliseconds) / 100 }
+            Err(_) { Long(0) }
+        } => available
+        available < Long(closingPauses()) -> if { Int(available) } else { closingPauses() } => longest
+        sender.request -> pausesAfter => pauses
+        pauses < longest -> if { pauses } else { longest } => first
+        endSending(sender.request.transport, first, longest)
+        sender -> abort
+    }
+
     # Finish an already-started message, closing even a persistent connection.
     public finish: self, sender: move ResponseStream, tail: ref [UInt8; ~] -> Result<Unit, DrainError> uses Network, Clock {
         UIntSize(tail -> len) == sender.remainingBytes
             -> unless {
                 Result<Unit, DrainError>.Err(model.DrainError.BodyLengthMismatch) -> return
             }
-        self -> remaining -> when {
-            Err(error) { Result<Unit, DrainError>.Err(error) -> return }
-            Ok(_) { }
-        }
+        self -> remaining? => ignored
         self -> send(sender.request.transport, tail)?
-        sender -> abort
+        self -> end(sender)
         Result<Unit, DrainError>.Ok
     }
 
@@ -648,7 +939,7 @@ impl Drain {
         }
         chunkLine(state!.line, 0, true)
         self -> send(state!.sender.request.transport, state!.line)?
-        state! -> abort
+        state! -> endWithin(self)
         Result<Unit, DrainError>.Ok
     }
 }
@@ -660,10 +951,36 @@ impl RequestBody {
         initial + received
     }
 
+    # Keeps the reason why the content is refused and tells the client once.
+    refuse: mut self, cause: http.Error -> Result<body.BodyProgress, Error> uses Network {
+        Option<http.Error>.Some(cause) => self.refusal
+        self.answered -> unless {
+            true => self.answered
+            sendRefusal(self.transport, cause.kind)
+        }
+        Result<body.BodyProgress, Error>.Err(model.Error.Http(cause))
+    }
+
     # Returns after decoder progress from existing bytes or after at most one
     # transport receive. The output and both encoded buffers remain caller/
     # instance owned; no intermediate body or input allocation is introduced.
+    # Content that is not well-formed or exceeds a limit is an error, after which
+    # the client has got its answer and the connection can only close.
     public readInto: mut self, output: mut [UInt8; ~] -> Result<body.BodyProgress, Error> uses Network {
+        self.refusal -> when {
+            Some(cause) { self -> refuse(cause) -> return }
+            None {}
+        }
+        self -> readContent(output) -> when {
+            Ok(progress) { Result<body.BodyProgress, Error>.Ok(progress) }
+            Err(error) => error -> when {
+                Http(cause) { self -> refuse(cause) }
+                else { Result<body.BodyProgress, Error>.Err(error) }
+            }
+        }
+    }
+
+    readContent: mut self, output: mut [UInt8; ~] -> Result<body.BodyProgress, Error> uses Network {
         self.bodyCursor < UIntSize(self.bytes -> len)
             -> if {
                 UIntSize(self.bytes -> len) - self.bodyCursor => available
@@ -697,6 +1014,12 @@ impl RequestBody {
                 }
             }
         }
+        # RFC 9110 section 10.1.1: the server must not wait for content before it
+        # sends the 100 (Continue) response that the client waits for.
+        self.awaitsContinue -> if {
+            false => self.awaitsContinue
+            socketSuccess(sendHead(self.transport, "100 Continue", ""))?
+        }
         self.transport -> receiveInto(self.input) -> when {
             Err(error) { Result<body.BodyProgress, Error>.Err(model.Error.Socket(error)) -> return }
             Ok(received) {
@@ -719,6 +1042,10 @@ impl RequestBody {
     # Consumes the decoder state and returns response authority only after body
     # framing is complete. Any over-read suffix remains in the returned Request.
     public finish: move self -> Result<Request, Error> {
+        self.refusal -> when {
+            Some(cause) { Result<Request, Error>.Err(model.Error.Http(cause)) -> return }
+            None {}
+        }
         self.decoder -> completion -> when {
             Err(error) { Result<Request, Error>.Err(model.Error.Http(error)) -> return }
             Ok(_) => Result<Request, Error>.Ok(Request {

@@ -1,0 +1,99 @@
+import std.net.http as http
+import std.net.http.error as errors
+import std.net.http.request as request
+import sys.file
+
+# Fixed cases of the rules that a server applies to the Host and Expect fields of
+# a request before it serves the request.
+
+kindName kind: errors.Kind -> Text => kind -> when {
+    InvalidAuthority { "InvalidAuthority" }
+    else { "another error" }
+}
+
+append output: mut [UInt8; ~], text: Text -> Unit {
+    UIntSize(0) => index!
+    index! < (text -> len) -> while {
+        output -> push(text -> byte(index!))
+        index! + 1 => index!
+    }
+}
+
+# Writes bytes as one line with `|` for every CRLF.
+showBytes label: Text, bytes: ref [UInt8; ~] -> Unit uses Console {
+    [UInt8; ~] => line!
+    0 => index!
+    index! < (bytes -> len) -> while {
+        bytes[index!] => byte
+        byte == '\r' -> unless { line! -> push(byte == '\n' -> if { UInt8('|') } else { byte }) }
+        index! + 1 => index!
+    }
+    line! -> file.borrowBytes => source
+    source -> slice(0, source -> len) => text
+    "$label$text" -> println
+}
+
+# Whether a server may serve a request with these fields in either version, and
+# whether the client may then wait for a 100 (Continue) response.
+receive parser: http.Parser, fields: Text -> Unit uses Console {
+    [UInt8; ~] => shown!
+    append(shown!, fields)
+    showBytes("", shown!)
+    receiveIn(parser, "1", fields)
+    receiveIn(parser, "0", fields)
+}
+
+receiveIn parser: http.Parser, version: Text, fields: Text -> Unit uses Console {
+    [UInt8; ~] => bytes!
+    append(bytes!, "GET / HTTP/1.")
+    append(bytes!, version)
+    append(bytes!, "\r\n")
+    append(bytes!, fields)
+    append(bytes!, "\r\n")
+    parser -> parseRequestBytes(bytes!) -> when {
+        Ok(head) {
+            head -> expectsContinue -> if { ", the client waits" } else { "" } => waits
+            head -> request.validateHost -> when {
+                Ok(_) { "  HTTP/1.$version valid$waits" -> println }
+                Err(error) { "  HTTP/1.$version $(kindName(error.kind)) at $(error.offset)$waits" -> println }
+            }
+        }
+        Err(error) { "  HTTP/1.$version refused" -> println }
+    }
+}
+
+run: -> Result<Unit, http.Error> uses Console {
+    http.limits(1_024, 256, 16, 64, 512)? => limits
+    http.parser(limits)? => parser
+    receive(parser, "")
+    receive(parser, "Host: a.test\r\n")
+    receive(parser, "Host:\r\n")
+    receive(parser, "Host: a.test\r\nhost: a.test\r\n")
+    receive(parser, "Host: a.test:\r\n")
+    receive(parser, "Host: :80\r\n")
+    receive(parser, "Host: a.test:65535\r\n")
+    receive(parser, "Host: a.test:65536\r\n")
+    receive(parser, "Host: a:1:2\r\n")
+    receive(parser, "Host: a%2Fb\r\n")
+    receive(parser, "Host: a%2\r\n")
+    receive(parser, "Host: a, b\r\n")
+    receive(parser, "Host: u@a.test\r\n")
+    receive(parser, "Host: http://a.test\r\n")
+    receive(parser, "Host: [2001:db8::1]:80\r\n")
+    receive(parser, "Host: [::1\r\n")
+    receive(parser, "Host: [::1]80\r\n")
+    receive(parser, "Host: [fe80::1%25a]\r\n")
+    receive(parser, "Host: a.test\r\nExpect: 100-continue\r\n")
+    receive(parser, "Host: a.test\r\nExpect: a=b;c, ,100-Continue\r\n")
+    receive(parser, "Host: a.test\r\nExpect: a\r\nexpect:\t100-continue\t\r\n")
+    receive(parser, "Host: a.test\r\nExpect: 100-continued, 100-continu\r\n")
+    receive(parser, "Expect: 100-continue\r\n")
+    Result<Unit, http.Error>.Ok
+}
+
+main {
+    run() -> when {
+        Ok(_) {}
+        Err(error) { "stopped: $(kindName(error.kind)) at $(error.offset)" -> println }
+    }
+}

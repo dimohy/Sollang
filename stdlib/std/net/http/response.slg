@@ -39,6 +39,7 @@ public struct ResponseWriter {
     public includeConnectionKeepAlive: Bool
     public bodyLength: UIntSize
     public bodyDisposition: BodyDisposition
+    includeConnectionUpgrade: Bool
 }
 
 public struct ResponseHead {
@@ -108,6 +109,7 @@ asciiEqualIgnoreCase value: Text, expected: Text -> Bool {
     true
 }
 
+# Fields that the writer owns.
 isReservedField name: Text -> Bool {
     (name -> asciiEqualIgnoreCase("Content-Length"))
         or (name -> asciiEqualIgnoreCase("Transfer-Encoding"))
@@ -208,9 +210,10 @@ impl ResponsePolicy {
         status == 204 -> if { true } else { false } => noContent
         status == 205 -> if { true } else { false } => resetContent
         status == 304 -> if { true } else { false } => notModified
-        (method -> asciiEqualIgnoreCase("CONNECT")) and status >= 200 and status < 300
+        # Method names are case-sensitive (RFC 9110 section 9.1).
+        method == "CONNECT" and status >= 200 and status < 300
             -> if { true } else { false } => tunnel
-        method -> asciiEqualIgnoreCase("HEAD") => headRequest
+        method == "HEAD" => headRequest
         informational or noContent or resetContent or tunnel
             -> if {
                 bodyLength == 0 -> unless {
@@ -273,6 +276,7 @@ impl ResponsePolicy {
             includeConnectionKeepAlive: includeConnectionKeepAlive
             bodyLength: bodyLength
             bodyDisposition: bodyDisposition
+            includeConnectionUpgrade: false
         })
     }
 
@@ -283,7 +287,7 @@ impl ResponsePolicy {
             Http10 { Result<ChunkedWriter, http.Error>.Err(responseError(errors.Kind.InvalidVersion, 0)) -> return }
             Http11 { }
         }
-        method -> asciiEqualIgnoreCase("CONNECT") -> if {
+        method == "CONNECT" -> if {
             Result<ChunkedWriter, http.Error>.Err(responseError(errors.Kind.ResponseBodyNotAllowed, 0)) -> return
         }
         self -> response(method, version, status, reason, 0, connection)? => writer
@@ -323,7 +327,7 @@ impl ChunkedHead {
             Http10 { false }
             Http11 {
                 request -> methodText => method
-                not (method -> asciiEqualIgnoreCase("HEAD")) and not (method -> asciiEqualIgnoreCase("CONNECT"))
+                not (method == "HEAD") and not (method == "CONNECT")
             }
         }
     }
@@ -363,7 +367,11 @@ impl ResponseWriter {
                 }
             valueIndex! + 1 => valueIndex!
         }
-        self.fieldCount + self.automaticFieldCount < self.limits.maxFieldCount
+        # RFC 9110 section 7.8: a message with Upgrade also needs a connection
+        # option of that name, so the first such field reserves a second one.
+        not self.includeConnectionUpgrade and (name -> asciiEqualIgnoreCase("Upgrade")) => needsOption
+        needsOption -> if { 1 } else { 0 } => optionCount
+        self.fieldCount + self.automaticFieldCount + optionCount < self.limits.maxFieldCount
             -> unless {
                 fieldError(errors.Kind.FieldCountLimitExceeded, UIntSize(self.fieldCount)) -> return
             }
@@ -374,6 +382,10 @@ impl ResponseWriter {
             }
         appendField(self.bytes, name, value)
         self.fieldCount + 1 => self.fieldCount
+        needsOption -> if {
+            self.automaticFieldCount + 1 => self.automaticFieldCount
+            true => self.includeConnectionUpgrade
+        }
         Result<Unit, http.Error>.Ok
     }
 
@@ -388,6 +400,7 @@ impl ResponseWriter {
         self.includeContentLength => includeContentLength
         self.includeConnectionClose => includeConnectionClose
         self.includeConnectionKeepAlive => includeConnectionKeepAlive
+        self.includeConnectionUpgrade => includeConnectionUpgrade
         self.bytes => bytes!
         2 => suffixLength!
         chunked -> if {
@@ -399,6 +412,7 @@ impl ResponseWriter {
         }
         includeConnectionClose -> if { suffixLength! + 19 => suffixLength! }
         includeConnectionKeepAlive -> if { suffixLength! + 24 => suffixLength! }
+        includeConnectionUpgrade -> if { suffixLength! + 21 => suffixLength! }
         suffixLength! <= limits.maxHeadBytes - (bytes! -> len)
             -> unless {
                 headError(errors.Kind.ResponseHeadLimitExceeded, UIntSize(bytes! -> len)) -> return
@@ -410,6 +424,7 @@ impl ResponseWriter {
         }
         includeConnectionClose -> if { appendField(bytes!, "Connection", "close") }
         includeConnectionKeepAlive -> if { appendField(bytes!, "Connection", "keep-alive") }
+        includeConnectionUpgrade -> if { appendField(bytes!, "Connection", "upgrade") }
         appendText(bytes!, "\r\n")
         includeConnectionClose
             -> if { model.ConnectionMode.Close } else { model.ConnectionMode.Persistent }

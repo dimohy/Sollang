@@ -86,13 +86,14 @@ public struct BodyDecoder {
     public lineSawCarriageReturn: Bool
     public trailerBytes: UIntSize
     public trailerFields: Int
+    # The first decoding error, which every later call returns again.
+    failure: Option<http.Error>
 }
 
 struct HeaderFraming {
     hasContentLength: Bool
     contentLength: UIntSize
-    hasTransferEncoding: Bool
-    finalTransferCodingChunked: Bool
+    chunked: Bool
 }
 
 bodyError kind: errors.Kind, offset: UIntSize -> http.Error => http.Error {
@@ -118,20 +119,6 @@ progressError kind: errors.Kind, offset: UIntSize -> Result<BodyProgress, http.E
 
 finishError kind: errors.Kind, offset: UIntSize -> Result<Unit, http.Error> {
     Result<Unit, http.Error>.Err(bodyError(kind, offset))
-}
-
-asciiTextEqualIgnoreCase value: Text, expected: Text -> Bool {
-    (value -> len) == (expected -> len) -> unless { false -> return }
-    UIntSize(0) => index!
-    index! < (value -> len) -> while {
-        value -> byte(index!) => left!
-        expected -> byte(index!) => right!
-        left! >= 'A' and left! <= 'Z' -> if { left! + UInt8('a' - 'A') => left! }
-        right! >= 'A' and right! <= 'Z' -> if { right! + UInt8('a' - 'A') => right! }
-        left! == right! -> unless { false -> return }
-        index! + 1 => index!
-    }
-    true
 }
 
 spanEqualIgnoreCase source: ref file.SourceText, start: UIntSize, length: UIntSize, expected: Text -> Bool {
@@ -169,22 +156,26 @@ isTokenByte byte: UInt8 -> Bool {
         or byte == '~'
 }
 
-isTrailerValueByte byte: UInt8 -> Bool {
+isDigitByte byte: UInt8 -> Bool => byte >= '0' and byte <= '9'
+
+# A byte that a field value, a quoted string or a quoted pair may hold.
+isFieldByte byte: UInt8 -> Bool {
     byte == '\t' or byte == ' ' or (byte >= '!' and byte <= '~') or byte >= 128
 }
 
+# A value that is not a decimal number is an InvalidContentLength error, however
+# large the number before the first other byte is.
 parseContentLength source: ref file.SourceText, value: http.Span, maximum: UIntSize -> Result<UIntSize, http.Error> {
-    value.length > 0 -> unless {
-        Result<UIntSize, http.Error>.Err(bodyError(errors.Kind.InvalidContentLength, value.start)) -> return
+    UIntSize(0) => index!
+    index! < value.length and isDigitByte(source -> byte(value.start + index!))
+        -> while { index! + 1 => index! }
+    value.length > 0 and index! == value.length -> unless {
+        Result<UIntSize, http.Error>.Err(bodyError(errors.Kind.InvalidContentLength, value.start + index!)) -> return
     }
     UIntSize(0) => parsed!
-    UIntSize(0) => index!
+    0 => index!
     index! < value.length -> while {
-        source -> byte(value.start + index!) => byte
-        byte >= '0' and byte <= '9' -> unless {
-            Result<UIntSize, http.Error>.Err(bodyError(errors.Kind.InvalidContentLength, value.start + index!)) -> return
-        }
-        UIntSize(byte - '0') => digit
+        UIntSize((source -> byte(value.start + index!)) - '0') => digit
         digit <= maximum and parsed! <= (maximum - digit) / 10
             -> unless {
                 Result<UIntSize, http.Error>.Err(bodyError(errors.Kind.BodyLimitExceeded, value.start + index!)) -> return
@@ -195,56 +186,46 @@ parseContentLength source: ref file.SourceText, value: http.Span, maximum: UIntS
     Result<UIntSize, http.Error>.Ok(parsed!)
 }
 
-parseTransferEncoding source: ref file.SourceText, value: http.Span -> Result<Bool, http.Error> {
-    value.length > 0 -> unless {
-        Result<Bool, http.Error>.Err(bodyError(errors.Kind.InvalidTransferEncoding, value.start)) -> return
-    }
+# Whether the Transfer-Encoding list names the chunked coding by the end of this
+# value; `named` tells whether an earlier field of the message does. RFC 9110
+# section 5.6.1.2 lets a list hold empty elements, which count for nothing.
+# Chunked is the only coding this module can decode, takes no parameter, and must
+# not be applied twice, so everything else is an InvalidTransferEncoding error.
+parseTransferEncoding source: ref file.SourceText, value: http.Span, named: Bool -> Result<Bool, http.Error> {
     UIntSize(0) => index!
-    false => found!
-    false => finalChunked!
+    named => chunked!
     index! < value.length -> while {
-        index! < value.length
-            and ((source -> byte(value.start + index!)) == ' ' or (source -> byte(value.start + index!)) == '\t')
-            -> while { index! + 1 => index! }
-        index! < value.length -> unless {
-            Result<Bool, http.Error>.Err(bodyError(errors.Kind.InvalidTransferEncoding, value.start + index!)) -> return
-        }
-        index! => tokenStart
-        index! < value.length and ((source -> byte(value.start + index!)) -> isTokenByte)
-            -> while {
-                index! + 1 => index!
+        source -> byte(value.start + index!) => separator
+        separator == ',' or separator == ' ' or separator == '\t'
+            -> if { index! + 1 => index! } else {
+                index! => tokenStart
+                index! < value.length and ((source -> byte(value.start + index!)) -> isTokenByte)
+                    -> while { index! + 1 => index! }
+                index! => tokenEnd
+                source -> spanEqualIgnoreCase(value.start + tokenStart, tokenEnd - tokenStart, "chunked") => known
+                known and not chunked! -> unless {
+                    Result<Bool, http.Error>.Err(bodyError(errors.Kind.InvalidTransferEncoding, value.start + tokenStart)) -> return
+                }
+                true => chunked!
+                index! < value.length
+                    and ((source -> byte(value.start + index!)) == ' ' or (source -> byte(value.start + index!)) == '\t')
+                    -> while { index! + 1 => index! }
+                index! < value.length and (source -> byte(value.start + index!)) != ','
+                    -> if {
+                        Result<Bool, http.Error>.Err(bodyError(errors.Kind.InvalidTransferEncoding, value.start + index!)) -> return
+                    }
             }
-        index! > tokenStart -> unless {
-            Result<Bool, http.Error>.Err(bodyError(errors.Kind.InvalidTransferEncoding, value.start + index!)) -> return
-        }
-        index! => tokenEnd
-        index! < value.length
-            and ((source -> byte(value.start + index!)) == ' ' or (source -> byte(value.start + index!)) == '\t')
-            -> while { index! + 1 => index! }
-        index! < value.length and (source -> byte(value.start + index!)) != ','
-            -> if {
-                Result<Bool, http.Error>.Err(bodyError(errors.Kind.InvalidTransferEncoding, value.start + index!)) -> return
-            }
-        source -> spanEqualIgnoreCase(value.start + tokenStart, tokenEnd - tokenStart, "chunked") => finalChunked!
-        true => found!
-        index! < value.length -> if {
-            index! + 1 => index!
-            index! < value.length -> unless {
-                Result<Bool, http.Error>.Err(bodyError(errors.Kind.InvalidTransferEncoding, value.start + index!)) -> return
-            }
-        }
     }
-    found! -> unless {
-        Result<Bool, http.Error>.Err(bodyError(errors.Kind.InvalidTransferEncoding, value.start)) -> return
-    }
-    Result<Bool, http.Error>.Ok(finalChunked!)
+    Result<Bool, http.Error>.Ok(chunked!)
 }
 
 headerFraming source: ref file.SourceText, fields: ref [http.Field; ~], limits: BodyLimits -> Result<HeaderFraming, http.Error> {
     false => hasContentLength!
     UIntSize(0) => contentLength!
+    Option<http.Error>.None => excess!
     false => hasTransferEncoding!
-    false => finalChunked!
+    UIntSize(0) => transferEncodingStart!
+    false => chunked!
     0 => index!
     index! < (fields -> len) -> while {
         fields[index!] => field
@@ -253,23 +234,40 @@ headerFraming source: ref file.SourceText, fields: ref [http.Field; ~], limits: 
                 hasContentLength! -> if {
                     Result<HeaderFraming, http.Error>.Err(bodyError(errors.Kind.DuplicateContentLength, field.name.start)) -> return
                 }
-                source -> parseContentLength(field.value, UIntSize(limits.maxDecodedBytes))? => parsedLength
                 true => hasContentLength!
-                parsedLength => contentLength!
+                source -> parseContentLength(field.value, UIntSize(limits.maxDecodedBytes)) -> when {
+                    Ok(length) { length => contentLength! }
+                    Err(error) => error.kind -> when {
+                        BodyLimitExceeded { Option<http.Error>.Some(error) => excess! }
+                        else { Result<HeaderFraming, http.Error>.Err(error) -> return }
+                    }
+                }
             }
         source -> spanEqualIgnoreCase(field.name.start, field.name.length, "Transfer-Encoding")
             -> if {
-                source -> parseTransferEncoding(field.value)? => parsedFinalChunked
+                source -> parseTransferEncoding(field.value, chunked!)? => named
+                named => chunked!
+                hasTransferEncoding! -> unless { field.value.start => transferEncodingStart! }
                 true => hasTransferEncoding!
-                parsedFinalChunked => finalChunked!
             }
         index! + 1 => index!
+    }
+    # The field needs at least one coding.
+    hasTransferEncoding! and not chunked! -> if {
+        Result<HeaderFraming, http.Error>.Err(bodyError(errors.Kind.InvalidTransferEncoding, transferEncodingStart!)) -> return
+    }
+    # A length above the limit matters only when the framing itself is valid. Both
+    # fields together are a conflict, which the caller reports.
+    chunked! -> unless {
+        excess! -> when {
+            Some(error) { Result<HeaderFraming, http.Error>.Err(error) -> return }
+            None {}
+        }
     }
     Result<HeaderFraming, http.Error>.Ok(HeaderFraming {
         hasContentLength: hasContentLength!
         contentLength: contentLength!
-        hasTransferEncoding: hasTransferEncoding!
-        finalTransferCodingChunked: finalChunked!
+        chunked: chunked!
     })
 }
 
@@ -283,6 +281,62 @@ hexValue byte: UInt8 -> Int {
     byte >= 'A' and byte <= 'F' -> if { Int(byte - 'A') + 10 -> return }
     byte >= 'a' and byte <= 'f' -> if { Int(byte - 'a') + 10 -> return }
     -1
+}
+
+# The position of the first byte from `start` on that is not a space or a tab.
+skipWhitespace line: ref [UInt8; ~], start: Int -> Int {
+    start => index!
+    index! < (line -> len) and (line[index!] == ' ' or line[index!] == '\t')
+        -> while { index! + 1 => index! }
+    index!
+}
+
+# The position of the first byte from `start` on that is not a token byte.
+skipToken line: ref [UInt8; ~], start: Int -> Int {
+    start => index!
+    index! < (line -> len) and (line[index!] -> isTokenByte)
+        -> while { index! + 1 => index! }
+    index!
+}
+
+# The position after the quoted string that opens at `start`, or `start` when the
+# line holds no whole quoted string there.
+skipQuotedString line: ref [UInt8; ~], start: Int -> Int {
+    start + 1 => index!
+    index! < (line -> len) -> while {
+        line[index!] == '"' -> if { index! + 1 -> return }
+        # A backslash quotes the byte after it.
+        line[index!] == '\\' -> if { index! + 1 => index! }
+        index! < (line -> len) and (line[index!] -> isFieldByte)
+            -> unless { start -> return }
+        index! + 1 => index!
+    }
+    start
+}
+
+# Whether the line from `start` to its end is a list of chunk extensions as RFC
+# 9112 section 7.1.1 defines it. Their names and values have no effect.
+isExtensionList line: ref [UInt8; ~], start: Int -> Bool {
+    start => index!
+    index! < (line -> len) -> while {
+        skipWhitespace(line, index!) => separator
+        separator < (line -> len) and line[separator] == ';'
+            -> unless { false -> return }
+        skipWhitespace(line, separator + 1) => name
+        skipToken(line, name) => nameEnd
+        nameEnd > name -> unless { false -> return }
+        nameEnd => index!
+        skipWhitespace(line, nameEnd) => assignment
+        assignment < (line -> len) and line[assignment] == '='
+            -> if {
+                skipWhitespace(line, assignment + 1) => value
+                value < (line -> len) and line[value] == '"' => quoted
+                quoted -> if { skipQuotedString(line, value) } else { skipToken(line, value) } => valueEnd
+                valueEnd > value -> unless { false -> return }
+                valueEnd => index!
+            }
+    }
+    true
 }
 
 parseChunkSize decoder: ref BodyDecoder -> Result<UIntSize, http.Error> {
@@ -308,18 +362,8 @@ parseChunkSize decoder: ref BodyDecoder -> Result<UIntSize, http.Error> {
     hasDigit! -> unless {
         Result<UIntSize, http.Error>.Err(bodyError(errors.Kind.InvalidChunkSize, decoder.encodedBytes)) -> return
     }
-    index! < (decoder.line -> len) -> if {
-        decoder.line[index!] == ';' -> unless {
-            Result<UIntSize, http.Error>.Err(bodyError(errors.Kind.InvalidChunkSize, decoder.encodedBytes)) -> return
-        }
-        index! + 1 => index!
-        index! < (decoder.line -> len) -> while {
-            decoder.line[index!] >= ' ' and decoder.line[index!] != 127
-                -> unless {
-                    Result<UIntSize, http.Error>.Err(bodyError(errors.Kind.InvalidChunkSize, decoder.encodedBytes)) -> return
-                }
-            index! + 1 => index!
-        }
+    decoder.line -> isExtensionList(index!) -> unless {
+        Result<UIntSize, http.Error>.Err(bodyError(errors.Kind.InvalidChunkSize, decoder.encodedBytes)) -> return
     }
     parsed! <= UIntSize(decoder.limits.maxDecodedBytes) - decoder.decodedBytes
         -> unless {
@@ -342,34 +386,25 @@ lineNameIs line: ref [UInt8; ~], length: Int, expected: Text -> Bool {
     true
 }
 
-validateTrailer decoder: ref BodyDecoder -> Result<Unit, http.Error> {
-    (decoder.line -> len) > 0 -> unless {
-        Result<Unit, http.Error>.Err(bodyError(errors.Kind.InvalidTrailer, decoder.encodedBytes)) -> return
-    }
-    decoder.line[0] != ' ' and decoder.line[0] != '\t'
-        -> unless {
-            Result<Unit, http.Error>.Err(bodyError(errors.Kind.InvalidTrailer, decoder.encodedBytes)) -> return
-        }
-    0 => colon!
-    colon! < (decoder.line -> len) and decoder.line[colon!] != ':'
-        -> while {
-            decoder.line[colon!] -> isTokenByte -> unless {
+# Checks one line of the trailer section. `continues` tells that the line is
+# obsolete line folding, which holds more of the value before it and no name.
+validateTrailer decoder: ref BodyDecoder, continues: Bool -> Result<Unit, http.Error> {
+    0 => valueIndex!
+    continues -> unless {
+        decoder.line -> skipToken(0) => colon
+        colon > 0 and colon < (decoder.line -> len) and decoder.line[colon] == ':'
+            -> unless {
                 Result<Unit, http.Error>.Err(bodyError(errors.Kind.InvalidTrailer, decoder.encodedBytes)) -> return
             }
-            colon! + 1 => colon!
-        }
-    colon! > 0 and colon! < (decoder.line -> len)
-        -> unless {
-            Result<Unit, http.Error>.Err(bodyError(errors.Kind.InvalidTrailer, decoder.encodedBytes)) -> return
-        }
-    (decoder.line -> lineNameIs(colon!, "Content-Length"))
-        or (decoder.line -> lineNameIs(colon!, "Transfer-Encoding"))
-        -> if {
-            Result<Unit, http.Error>.Err(bodyError(errors.Kind.InvalidTrailer, decoder.encodedBytes)) -> return
-        }
-    colon! + 1 => valueIndex!
+        (decoder.line -> lineNameIs(colon, "Content-Length"))
+            or (decoder.line -> lineNameIs(colon, "Transfer-Encoding"))
+            -> if {
+                Result<Unit, http.Error>.Err(bodyError(errors.Kind.InvalidTrailer, decoder.encodedBytes)) -> return
+            }
+        colon + 1 => valueIndex!
+    }
     valueIndex! < (decoder.line -> len) -> while {
-        decoder.line[valueIndex!] -> isTrailerValueByte
+        decoder.line[valueIndex!] -> isFieldByte
             -> unless {
                 Result<Unit, http.Error>.Err(bodyError(errors.Kind.InvalidTrailer, decoder.encodedBytes)) -> return
             }
@@ -411,15 +446,12 @@ selectIncomingBody policy: BodyPolicy, head: ref http.RequestHead -> Result<Body
     policy.limits => selectedLimits
     head.source -> headerFraming(head.fields, selectedLimits) => framingResult
     framingResult? => framing
-    framing.hasTransferEncoding and framing.hasContentLength
+    framing.chunked and framing.hasContentLength
         -> if {
             planError(errors.Kind.ConflictingBodyFraming, head.bodyStart) -> return
         }
-    framing.hasTransferEncoding -> if {
-        framing.finalTransferCodingChunked -> if {
-            Result<BodyPlan, http.Error>.Ok(plan(model.BodyFraming.Chunked, selectedLimits)) -> return
-        }
-        planError(errors.Kind.IndeterminateRequestBody, head.bodyStart) -> return
+    framing.chunked -> if {
+        Result<BodyPlan, http.Error>.Ok(plan(model.BodyFraming.Chunked, selectedLimits)) -> return
     }
     framing.hasContentLength -> if {
         Result<BodyPlan, http.Error>.Ok(plan(model.BodyFraming.ContentLength(framing.contentLength), selectedLimits)) -> return
@@ -432,28 +464,25 @@ selectReplyBody context: ResponseBodyContext, head: ref http.ResponseHead -> Res
     selectedPolicy.limits => selectedLimits
     context.verb => verb
     head.status => status
-    (verb -> asciiTextEqualIgnoreCase("HEAD"))
+    verb == "HEAD"
         or (status >= 100 and status < 200)
         or status == 204
         or status == 304
         -> if {
             Result<BodyPlan, http.Error>.Ok(plan(model.BodyFraming.None, selectedLimits)) -> return
         }
-    (verb -> asciiTextEqualIgnoreCase("CONNECT")) and status >= 200 and status < 300
+    verb == "CONNECT" and status >= 200 and status < 300
         -> if {
             Result<BodyPlan, http.Error>.Ok(plan(model.BodyFraming.Tunnel, selectedLimits)) -> return
         }
     head.source -> headerFraming(head.fields, selectedLimits) => framingResult
     framingResult? => framing
-    framing.hasTransferEncoding and framing.hasContentLength
+    framing.chunked and framing.hasContentLength
         -> if {
             planError(errors.Kind.ConflictingBodyFraming, head.bodyStart) -> return
         }
-    framing.hasTransferEncoding -> if {
-        framing.finalTransferCodingChunked -> if {
-            Result<BodyPlan, http.Error>.Ok(plan(model.BodyFraming.Chunked, selectedLimits)) -> return
-        }
-        Result<BodyPlan, http.Error>.Ok(plan(model.BodyFraming.UntilClose, selectedLimits)) -> return
+    framing.chunked -> if {
+        Result<BodyPlan, http.Error>.Ok(plan(model.BodyFraming.Chunked, selectedLimits)) -> return
     }
     framing.hasContentLength -> if {
         Result<BodyPlan, http.Error>.Ok(plan(model.BodyFraming.ContentLength(framing.contentLength), selectedLimits)) -> return
@@ -482,6 +511,7 @@ decoderResult limits: BodyLimits, mode: BodyMode, phase: BodyPhase, expectedByte
         lineSawCarriageReturn: false
         trailerBytes: 0
         trailerFields: 0
+        failure: Option<http.Error>.None
     })
 }
 
@@ -513,7 +543,7 @@ impl BodyDecoder {
         self -> writeRangeCore(input, 0, UIntSize(input -> len), output)
     }
 
-    # Decodes one exact range from caller-owned storage. Validation precedes
+    # Decodes one exact range from caller-owned storage. Range validation precedes
     # decoder or output mutation, and BodyProgress.consumed is relative to the
     # requested range so the caller can retain pipelined bytes after it.
     public writeRange: mut self, input: [UInt8], offset: UIntSize, length: UIntSize, output: mut [UInt8; ~] -> Result<BodyProgress, http.Error> {
@@ -525,7 +555,24 @@ impl BodyDecoder {
         self -> writeRangeCore(input, offset, length, output)
     }
 
+    # A body that is not well-formed or exceeds a limit stays refused: input
+    # after the first error is never taken for a new part of the body.
     writeRangeCore: mut self, input: [UInt8], offset: UIntSize, inputLength: UIntSize, output: mut [UInt8; ~] -> Result<BodyProgress, http.Error> {
+        self.failure -> when {
+            Some(error) { Result<BodyProgress, http.Error>.Err(error) -> return }
+            None {}
+        }
+        self -> decodeRange(input, offset, inputLength, output) => decoded
+        decoded -> when {
+            Ok(progress) { Result<BodyProgress, http.Error>.Ok(progress) }
+            Err(error) {
+                Option<http.Error>.Some(error) => self.failure
+                Result<BodyProgress, http.Error>.Err(error)
+            }
+        }
+    }
+
+    decodeRange: mut self, input: [UInt8], offset: UIntSize, inputLength: UIntSize, output: mut [UInt8; ~] -> Result<BodyProgress, http.Error> {
         UIntSize(0) => consumed!
         UIntSize(0) => produced!
         self.phase -> isCompletePhase -> if {
@@ -628,12 +675,15 @@ impl BodyDecoder {
                             (self.line -> len) == 0 -> if {
                                 model.BodyPhase.Complete => self.phase
                             } else {
-                                self.trailerFields < self.limits.maxTrailerFields
+                                # RFC 9112 section 5.2: a line that begins with whitespace
+                                # continues the field before it.
+                                self.trailerFields > 0 and (self.line[0] == ' ' or self.line[0] == '\t') => continues
+                                continues or self.trailerFields < self.limits.maxTrailerFields
                                     -> unless {
                                         progressError(errors.Kind.TrailerLimitExceeded, self.encodedBytes) -> return
                                     }
-                                self -> validateTrailer?
-                                self.trailerFields + 1 => self.trailerFields
+                                self -> validateTrailer(continues)?
+                                continues -> unless { self.trailerFields + 1 => self.trailerFields }
                             }
                             [UInt8; ~] => self.line
                             false => self.lineSawCarriageReturn
@@ -663,7 +713,12 @@ impl BodyDecoder {
     # Checks terminal framing without consuming the decoder. Orchestrators that
     # own adjacent transport/buffer fields use this before a single aggregate
     # typestate move; standalone callers normally prefer consuming finish.
+    # After a decoding error the result is that error.
     public completion: self -> Result<Unit, http.Error> {
+        self.failure -> when {
+            Some(error) { Result<Unit, http.Error>.Err(error) -> return }
+            None {}
+        }
         self.mode -> isUntilCloseMode -> if { Result<Unit, http.Error>.Ok -> return }
         self.phase -> isCompletePhase -> if { Result<Unit, http.Error>.Ok -> return }
         finishError(errors.Kind.IncompleteBody, self.encodedBytes)

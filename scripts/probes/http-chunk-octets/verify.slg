@@ -1,0 +1,270 @@
+import std.net.http as http
+import std.net.http.body as body
+import std.net.http.error as errors
+
+# Puts every octet value at every position of small chunked bodies and of
+# Transfer-Encoding values. Every body goes through the decoder whole and cut in
+# two at every position. model.py prints the expected lines from its own grammar.
+
+# How one run of the decoder ends. The kinds and positions are those of model.py.
+struct Outcome {
+    kind: Int
+    position: Int
+    content: Int
+}
+
+struct Totals {
+    complete: Int
+    partial: Int
+    refused: Int
+    checksum: Int
+    # Runs with a cut that end in another way than the whole run.
+    cut: Int
+    # Refused bodies for which a later call does not repeat the error.
+    again: Int
+}
+
+digest value: Int, item: Int -> Int => (value * 31 + item) % 1_000_003
+
+digestBytes bytes: [UInt8] -> Int {
+    1 => result!
+    0 => index!
+    index! < (bytes -> len) -> while {
+        digest(result!, Int(bytes[index!])) => result!
+        index! + 1 => index!
+    }
+    result!
+}
+
+kindNumber kind: errors.Kind -> Int => kind -> when {
+    BodyLimitExceeded { 1 }
+    ChunkLineLimitExceeded { 2 }
+    InvalidChunkSize { 3 }
+    MissingChunkDataTerminator { 4 }
+    TrailerLimitExceeded { 5 }
+    InvalidTrailer { 6 }
+    else { 99 }
+}
+
+isTransferEncodingError kind: errors.Kind -> Bool => kind -> when {
+    InvalidTransferEncoding { true }
+    else { false }
+}
+
+same left: Outcome, right: Outcome -> Bool {
+    left.kind == right.kind and left.position == right.position and left.content == right.content
+}
+
+# A text literal cannot hold a quotation mark: ` stands for one and / for a
+# backslash.
+octets text: Text -> [UInt8; ~] {
+    [UInt8; ~] => bytes!
+    UIntSize(0) => index!
+    index! < (text -> len) -> while {
+        text -> byte(index!) => byte
+        byte == '`' -> if { UInt8(34) } else { byte == '/' -> if { UInt8(92) } else { byte } } => octet
+        bytes! -> push(octet)
+        index! + 1 => index!
+    }
+    bytes!
+}
+
+chunkedPlan: -> Result<body.BodyPlan, http.Error> {
+    http.limits(256, 64, 4, 32, 64)? => limits
+    http.parser(limits)? => parser
+    parser -> parseRequest("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")? => head
+    bodyPolicy()? => policy
+    policy -> request(head)
+}
+
+bodyPolicy: -> Result<body.BodyPolicy, http.Error> {
+    body.BodyLimits {
+        maxEncodedBytes: 4_096
+        maxDecodedBytes: 64
+        maxChunkLineBytes: 24
+        maxTrailerBytes: 40
+        maxTrailerFields: 2
+    } -> policy
+}
+
+# Whether the decoder that returned `error` gives it again, for more input and
+# for the final check.
+repeats decoder: mut body.BodyDecoder, input: ref [UInt8; ~], error: http.Error -> Bool {
+    [UInt8; ~] => content!
+    decoder -> write(input, content!) -> when {
+        Ok(_) { false }
+        Err(next) { (next.kind -> kindNumber) == (error.kind -> kindNumber) and next.offset == error.offset }
+    } => writes
+    decoder -> completion -> when {
+        Ok(_) { false }
+        Err(next) { (next.kind -> kindNumber) == (error.kind -> kindNumber) and next.offset == error.offset }
+    } => completes
+    writes and completes
+}
+
+# Decodes the octets before `cut` and then the others.
+decode plan: body.BodyPlan, input: ref [UInt8; ~], cut: Int, totals: mut Totals -> Outcome {
+    input -> len => length
+    [UInt8; ~] => content!
+    plan -> decoder -> when {
+        Ok(value) { value }
+        Err(_) { Outcome { kind: 99, position: 0, content: 0 } -> return }
+    } => decoder!
+    0 => start!
+    cut => end!
+    true => feeding!
+    feeding! -> while {
+        decoder! -> writeRange(input, UIntSize(start!), UIntSize(end! - start!), content!) => written
+        written -> when {
+            Ok(progress) {
+                progress.complete -> if {
+                    Outcome { kind: 0, position: start! + Int(progress.consumed), content: content! -> digestBytes } -> return
+                }
+            }
+            Err(error) {
+                cut == length -> if {
+                    repeats(decoder!, input, error) -> unless { totals.again + 1 => totals.again }
+                }
+                Outcome { kind: error.kind -> kindNumber, position: Int(error.offset), content: content! -> digestBytes } -> return
+            }
+        }
+        end! == length -> if { false => feeding! }
+        end! => start!
+        length => end!
+    }
+    Outcome { kind: 7, position: length, content: content! -> digestBytes }
+}
+
+bodies plan: body.BodyPlan, label: Text, text: Text -> Unit uses Console {
+    octets(text) => input!
+    input! -> len => length
+    Totals { complete: 0, partial: 0, refused: 0, checksum: 1, cut: 0, again: 0 } => totals!
+    0 => position!
+    position! < length -> while {
+        input![position!] => original
+        0 => value!
+        value! < 256 -> while {
+            UInt8(value!) => input![position!]
+            decode(plan, input!, length, totals!) => whole
+            whole.kind -> when {
+                == 0 { totals!.complete + 1 => totals!.complete }
+                == 7 { totals!.partial + 1 => totals!.partial }
+                else { totals!.refused + 1 => totals!.refused }
+            }
+            digest(digest(digest(totals!.checksum, whole.kind), whole.position), whole.content) => totals!.checksum
+            0 => cut!
+            cut! < length -> while {
+                decode(plan, input!, cut!, totals!) => parted
+                same(whole, parted) -> unless { totals!.cut + 1 => totals!.cut }
+                cut! + 1 => cut!
+            }
+            value! + 1 => value!
+        }
+        original => input![position!]
+        position! + 1 => position!
+    }
+    "$label complete=$(totals!.complete) partial=$(totals!.partial) refused=$(totals!.refused) checksum=$(totals!.checksum) cut=$(totals!.cut) again=$(totals!.again)" -> println
+}
+
+# 1 for a chunked message, 0 for a refused one, and 2 for every other result.
+requestResult parser: http.Parser, policy: body.BodyPolicy, bytes: ref [UInt8; ~] -> Int {
+    parser -> parseRequestBytes(bytes) -> when {
+        Ok(value) { value }
+        Err(_) { 0 -> return }
+    } => head
+    policy -> request(head) => planned
+    planned -> planResult
+}
+
+responseResult parser: http.Parser, policy: body.BodyPolicy, bytes: ref [UInt8; ~] -> Int {
+    parser -> parseResponseBytes(bytes) -> when {
+        Ok(value) { value }
+        Err(_) { 0 -> return }
+    } => head
+    policy -> responseContext("GET") -> plan(head) => planned
+    planned -> planResult
+}
+
+planResult planned: Result<body.BodyPlan, http.Error> -> Int => planned -> when {
+    Ok(plan) => plan.framing -> when {
+        Chunked { 1 }
+        else { 2 }
+    }
+    Err(error) { error.kind -> isTransferEncodingError -> if { 0 } else { 2 } }
+}
+
+# `text` is a head whose octets from every `<` to the next `>` change.
+codings parser: http.Parser, policy: body.BodyPolicy, response: Bool, label: Text, text: Text -> Unit uses Console {
+    [UInt8; ~] => bytes!
+    [Int; ~] => positions!
+    false => changing!
+    UIntSize(0) => index!
+    index! < (text -> len) -> while {
+        text -> byte(index!) => byte
+        byte -> when {
+            == '<' { true => changing! }
+            == '>' { false => changing! }
+            else {
+                changing! -> if { positions! -> push(bytes! -> len) }
+                bytes! -> push(byte)
+            }
+        }
+        index! + 1 => index!
+    }
+    0 => accepted!
+    0 => refused!
+    0 => other!
+    1 => checksum!
+    0 => at!
+    at! < (positions! -> len) -> while {
+        positions![at!] => position
+        bytes![position] => original
+        0 => value!
+        value! < 256 -> while {
+            UInt8(value!) => bytes![position]
+            response -> if { responseResult(parser, policy, bytes!) } else { requestResult(parser, policy, bytes!) } => result
+            result -> when {
+                == 0 { refused! + 1 => refused! }
+                == 1 { accepted! + 1 => accepted! }
+                else { other! + 1 => other! }
+            }
+            digest(checksum!, result) => checksum!
+            value! + 1 => value!
+        }
+        original => bytes![position]
+        at! + 1 => at!
+    }
+    "$label accepted=$(accepted!) refused=$(refused!) checksum=$(checksum!) other=$(other!)" -> println
+}
+
+run: -> Result<Unit, http.Error> uses Console {
+    chunkedPlan()? => plan
+    bodies(plan, "chunks", "4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\nGET")
+    bodies(plan, "sizes", "00A\r\n0123456789\r\n0b\r\n0123456789a\r\n00\r\n\r\n")
+    bodies(plan, "content limit", "3f\r\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\r\n1\r\ny\r\n0\r\n\r\n")
+    bodies(plan, "extensions", "3;a;b=c\r\nabc\r\n0;last\r\n\r\n")
+    bodies(plan, "spaced extensions", "3 \t; a\t = b ;c\r\nabc\r\n0 ;\td\r\n\r\n")
+    bodies(plan, "quoted extension", "2;a=`x\ty/`/z` ; b\r\nab\r\n0\r\n\r\n")
+    bodies(plan, "trailers", "0\r\nAb: c\r\nX-Y:\tz \r\n\r\nGET")
+    bodies(plan, "folded trailer", "1\r\na\r\n0\r\nA: b\r\n\tc d\r\n\r\n")
+    bodies(plan, "framing trailer", "0\r\nContent-Length: 1\r\n\r\n")
+    http.limits(256, 64, 4, 32, 64)? => limits
+    http.parser(limits)? => parser
+    bodyPolicy()? => policy
+    codings(parser, policy, false, "request one coding", "POST / HTTP/1.1\r\nTransfer-Encoding: <chunked>\r\n\r\n")
+    codings(parser, policy, true, "response one coding", "HTTP/1.1 200 OK\r\nTransfer-Encoding: <chunked>\r\n\r\n")
+    codings(parser, policy, false, "request empty elements", "POST / HTTP/1.1\r\nTransfer-Encoding: < ,\tChunked , ,>\r\n\r\n")
+    codings(parser, policy, true, "response empty elements", "HTTP/1.1 200 OK\r\nTransfer-Encoding: < ,\tChunked , ,>\r\n\r\n")
+    codings(parser, policy, false, "request two codings", "POST / HTTP/1.1\r\nTransfer-Encoding: <gzip, chunked>\r\n\r\n")
+    codings(parser, policy, true, "response two codings", "HTTP/1.1 200 OK\r\nTransfer-Encoding: <gzip, chunked>\r\n\r\n")
+    codings(parser, policy, false, "request two fields", "POST / HTTP/1.1\r\nTransfer-Encoding: <, >\r\nTransfer-Encoding: <chunked>\r\n\r\n")
+    codings(parser, policy, true, "response two fields", "HTTP/1.1 200 OK\r\nTransfer-Encoding: <, >\r\nTransfer-Encoding: <chunked>\r\n\r\n")
+    Result<Unit, http.Error>.Ok
+}
+
+main {
+    run() -> when {
+        Ok(_) {}
+        Err(error) { "setup failed" -> println }
+    }
+}

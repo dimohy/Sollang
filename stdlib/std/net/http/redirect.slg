@@ -199,7 +199,6 @@ impl RedirectPolicy {
             byte == '#' and end! == length -> if { index! => end! }
             index! + 1 => index!
         }
-        end! > 0 -> unless { refuse(model.Refusal.MissingLocation) -> return }
 
         base.scheme => scheme!
         base.authority => authority!
@@ -236,7 +235,10 @@ impl RedirectPolicy {
                     (location -> byte(pathStart!)) == '@' -> if { refuse(model.Refusal.InvalidLocation) -> return }
                     pathStart! + 1 => pathStart!
                 }
-            pathStart! > authorityStart -> unless { refuse(model.Refusal.InvalidLocation) -> return }
+            # RFC 9110 section 4.2.1: a reference without a host is invalid, and so
+            # is one that has only a port.
+            pathStart! > authorityStart and (location -> byte(authorityStart)) != ':'
+                -> unless { refuse(model.Refusal.InvalidLocation) -> return }
             location -> slice(authorityStart, pathStart! - authorityStart) => authority!
         }
 
@@ -249,8 +251,11 @@ impl RedirectPolicy {
                 -> if { "/" => pathPrefix! }
         }
         relative! -> if {
-            (pathSuffix -> byte(0)) == '?' => queryOnly
-            base.target -> slice(UIntSize(0), base.target -> basePathLength(not queryOnly)) => pathPrefix!
+            # RFC 3986 section 5.2.2: only a fragment keeps the base target.
+            suffixLength == 0 -> if { base.target => pathPrefix! } else {
+                (pathSuffix -> byte(0)) == '?' => queryOnly
+                base.target -> slice(UIntSize(0), base.target -> basePathLength(not queryOnly)) => pathPrefix!
+            }
         }
 
         base.scheme -> isHttps => baseSecure

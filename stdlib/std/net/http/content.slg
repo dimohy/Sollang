@@ -146,26 +146,31 @@ impl DecodingPolicy {
         "identity"
     }
 
-    # Selects the coding named by one Content-Encoding field value. An empty
-    # value means identity. Stacked codings are refused.
+    # Selects the coding named by one Content-Encoding field value. Empty list
+    # elements are ignored, and a value without a coding means identity. Stacked
+    # codings are refused.
     public coding: self, value: Text -> Result<Coding, Error> {
         self -> valid -> unless { codingError(model.Error.InvalidPolicy) -> return }
         value -> len => length
         UIntSize(0) => start!
-        start! < length and ((value -> byte(start!)) -> isOws)
-            -> while { start! + 1 => start! }
-        length => end!
-        end! > start! and ((value -> byte(end! - 1)) -> isOws)
-            -> while { end! - 1 => end! }
-        end! > start! -> unless { Result<Coding, Error>.Ok(model.Coding.Identity) -> return }
-        start! => index!
-        index! < end! and ((value -> byte(index!)) -> isTokenByte)
-            -> while { index! + 1 => index! }
-        index! < end! -> if {
-            (value -> byte(index!)) == ','
-                -> if { codingError(model.Error.MultipleCodings) -> return }
-            codingError(model.Error.InvalidField) -> return
+        UIntSize(0) => end!
+        UIntSize(0) => index!
+        index! < length -> while {
+            value -> byte(index!) => separator
+            separator == ',' or (separator -> isOws)
+                -> if { index! + 1 => index! } else {
+                    end! > start! -> if { codingError(model.Error.MultipleCodings) -> return }
+                    index! => start!
+                    index! < length and ((value -> byte(index!)) -> isTokenByte)
+                        -> while { index! + 1 => index! }
+                    index! => end!
+                    index! < length and ((value -> byte(index!)) -> isOws)
+                        -> while { index! + 1 => index! }
+                    end! > start! and (index! == length or (value -> byte(index!)) == ',')
+                        -> unless { codingError(model.Error.InvalidField) -> return }
+                }
         }
+        end! > start! -> unless { Result<Coding, Error>.Ok(model.Coding.Identity) -> return }
         value -> tokenCoding(start!, end! - start!)? => coding
         self -> accepts(coding) -> unless { codingError(model.Error.NotAccepted) -> return }
         Result<Coding, Error>.Ok(coding)

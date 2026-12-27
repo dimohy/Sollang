@@ -43,6 +43,12 @@ def head(data,start,request):
 def bad(v):
     try: v.decode('utf-8'); return None
     except UnicodeDecodeError as e: return e.start
+def persists(version,fields):
+    """3 when the connection may stay open after the message, 4 when not, 5 when a Connection field is malformed"""
+    options=[x.strip(b' \t').lower() for n,v,_ in fields if n.lower()==b'connection' for x in v.split(b',')]
+    if any(x and not re.fullmatch(TOK,x) for x in options): return 5
+    coded=any(n.lower()==b'transfer-encoding' for n,_,_ in fields)
+    return 3 if b'close' not in options and (version==b'HTTP/1.1' or (b'keep-alive' in options and not coded)) else 4
 class T:
     def __init__(s): s.a=s.r=s.o=0; s.c=1
     def txt(s,v,off):
@@ -55,28 +61,33 @@ class T:
         m,fields,body,_=h; s.a+=1
         s.c=text(s.c,m[1]); s.c=text(s.c,m[2])
         for n,v,off in fields: s.c=text(s.c,n); s.txt(v,off); s.c=text(s.c,v)
-        s.c=dg(s.c,body-start)
+        s.c=dg(s.c,persists(m[3],fields)); s.c=dg(s.c,body-start)
     def res(s,data):
         h=head(data,0,False)
         if h is None: s.r+=1; return
         m,fields,body,_=h; s.a+=1
         s.txt(m[3] or b'',m.start(3) if m[3] is not None else 12)
-        closes=keep=coded=False; err=False
         for n,v,off in fields:
             s.c=text(s.c,n); s.txt(v,off); s.c=text(s.c,v)
             if n.lower()==b'connection':
                 parts=[x.strip(b' \t') for x in v.split(b',')]; toks=[x for x in parts if x]
-                if any(not re.fullmatch(TOK,x) for x in toks): s.c=dg(s.c,2); err=True
-                else:
-                    s.c=dg(s.c,1 if b'close' in [x.lower() for x in toks] else 0)
-                    closes|=b'close' in [x.lower() for x in toks]; keep|=b'keep-alive' in [x.lower() for x in toks]
-            if n.lower()==b'transfer-encoding': coded=True
-        s.c=dg(s.c,5) if err else dg(s.c,3 if (not closes and (m[1]==b'HTTP/1.1' or (keep and not coded))) else 4)
-def run(label,t,prefix=0,request=True):
+                if any(not re.fullmatch(TOK,x) for x in toks): s.c=dg(s.c,2)
+                else: s.c=dg(s.c,1 if b'close' in [x.lower() for x in toks] else 0)
+        s.c=dg(s.c,persists(m[1],fields))
+def unfold(data):
+    """the head after a client replaced every line folding, the line break with the whitespace around it, by
+    spaces (RFC 9112 section 5.2); the line after the status line continues no field, so it stays"""
+    first,end=data.find(b'\r\n'),data.find(b'\r\n\r\n')
+    out=bytearray(data)
+    for m in re.finditer(rb'[ \t]*(\r\n)[ \t]+',data):
+        if m.start(1)!=first and (end<0 or m.start(1)<end): out[m.start():m.end()]=b' '*(m.end()-m.start())
+    return bytes(out)
+def run(label,t,prefix=0,request=True,folded=False):
     s=T()
     for p in range(len(t)):
         for v in range(256):
             d=bytearray(t); d[p]=v; d=b'\xc3'*prefix+bytes(d)
+            if folded: d=unfold(d)
             s.req(d,prefix) if request else s.res(d)
     print(f'{label} accepted={s.a} refused={s.r} opaque={s.o} checksum={s.c}')
 plain=b'GET /a HTTP/1.1\r\nHost: a.b\r\nX: \tv w \r\n\r\n'
@@ -85,5 +96,11 @@ sys.stdout.reconfigure(encoding='utf-8',newline='\n')
 run('request',plain); run('request in a range',plain,3)
 run('request after an empty line',b'\r\nGET / HTTP/1.0\r\n\r\ntail')
 run('request before other octets','GET / HTTP/1.1\r\nA: é€😀\r\n\r\n'.encode(),1)
+run('request that ends',b'GET / HTTP/1.1\r\nConnection: a, close\r\n\r\n')
+run('request with a coding',b'GET / HTTP/1.0\r\nConnection: keep-alive\r\nTransfer-Encoding: b\r\n\r\n')
 run('response',b'HTTP/1.0 200 OK\r\nConnection: a, close\r\n\r\n',0,False)
+run('response with a coding',b'HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nTransfer-Encoding: b\r\n\r\n',0,False)
 run('response with text','HTTP/1.1 404 é\r\nX: €\r\nY: 😀\r\n\r\n'.encode(),0,False)
+print('unfolded fields=2 [a   b   c]\nkept refused at 17')
+run('folded response',b'HTTP/1.1 200 OK\r\nX: a\r\n b\r\nConnection: c\r\n\t, close\r\n\r\n d\r\n e',0,False,True)
+print('unfolded refused at 32\nkept refused at 15')

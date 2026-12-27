@@ -1,0 +1,241 @@
+import std.net.http as http
+import std.net.http.body as body
+import std.net.http.error as errors
+import std.net.http.request as request
+import std.net.http.response as response
+import sys.file
+
+# Fixed cases of the rules that decide how a message is framed and which heads
+# the writers build: exact method names, transfer coding lists, and fields and
+# lengths that a request or response must not have.
+
+kindName kind: errors.Kind -> Text => kind -> when {
+    BodyLimitExceeded { "BodyLimitExceeded" }
+    ConflictingBodyFraming { "ConflictingBodyFraming" }
+    DuplicateContentLength { "DuplicateContentLength" }
+    FieldCountLimitExceeded { "FieldCountLimitExceeded" }
+    InvalidAuthority { "InvalidAuthority" }
+    InvalidContentLength { "InvalidContentLength" }
+    InvalidTarget { "InvalidTarget" }
+    InvalidTargetMethod { "InvalidTargetMethod" }
+    InvalidTransferEncoding { "InvalidTransferEncoding" }
+    ReservedRequestField { "ReservedRequestField" }
+    ReservedResponseField { "ReservedResponseField" }
+    ResponseBodyNotAllowed { "ResponseBodyNotAllowed" }
+    ResponseHeadLimitExceeded { "ResponseHeadLimitExceeded" }
+    else { "another error" }
+}
+
+append output: mut [UInt8; ~], text: Text -> Unit {
+    UIntSize(0) => index!
+    index! < (text -> len) -> while {
+        output -> push(text -> byte(index!))
+        index! + 1 => index!
+    }
+}
+
+# Writes bytes as one line with `|` for every CRLF.
+showBytes label: Text, bytes: ref [UInt8; ~] -> Unit uses Console {
+    [UInt8; ~] => line!
+    0 => index!
+    index! < (bytes -> len) -> while {
+        bytes[index!] => byte
+        byte == '\r' -> unless { line! -> push(byte == '\n' -> if { UInt8('|') } else { byte }) }
+        index! + 1 => index!
+    }
+    line! -> file.borrowBytes => source
+    source -> slice(0, source -> len) => text
+    "$label$text" -> println
+}
+
+showPlan label: Text, outcome: Result<body.BodyPlan, http.Error> -> Unit uses Console {
+    outcome -> when {
+        Ok(plan) => plan.framing -> when {
+            None { "$label none" -> println }
+            ContentLength(length) { "$label length $length" -> println }
+            Chunked { "$label chunked" -> println }
+            UntilClose { "$label until close" -> println }
+            Tunnel { "$label tunnel" -> println }
+        }
+        Err(error) { "$label $(kindName(error.kind)) at $(error.offset)" -> println }
+    }
+}
+
+# The framing that the same fields give a request and a response to GET.
+framing policy: body.BodyPolicy, parser: http.Parser, fields: Text -> Unit uses Console {
+    [UInt8; ~] => incoming!
+    append(incoming!, "POST / HTTP/1.1\r\n")
+    append(incoming!, fields)
+    append(incoming!, "\r\n")
+    [UInt8; ~] => outgoing!
+    append(outgoing!, "HTTP/1.1 200 OK\r\n")
+    append(outgoing!, fields)
+    append(outgoing!, "\r\n")
+    [UInt8; ~] => shown!
+    append(shown!, fields)
+    showBytes("", shown!)
+    parser -> parseRequestBytes(incoming!) -> when {
+        Ok(head) { showPlan("  request", policy -> request(head)) }
+        Err(error) { "  request refused" -> println }
+    }
+    parser -> parseResponseBytes(outgoing!) -> when {
+        Ok(head) { showPlan("  response", policy -> responseContext("GET") -> plan(head)) }
+        Err(error) { "  response refused" -> println }
+    }
+}
+
+# What a method means for the reader and for the writers of a response.
+reply bodies: body.BodyPolicy, responses: response.ResponsePolicy, parser: http.Parser, method: Text -> Result<Unit, http.Error> uses Console {
+    parser -> parseResponse("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n")? => head
+    showPlan(method, bodies -> responseContext(method) -> plan(head))
+    responses -> response(method, http.Version.Http11, 200, "OK", 0, response.ConnectionMode.Persistent)? => writer
+    writer.bodyDisposition -> when {
+        Send { "send" }
+        Suppress { "suppress" }
+        Tunnel { "tunnel" }
+    } => written
+    responses -> chunkedResponse(method, http.Version.Http11, 200, "OK", response.ConnectionMode.Persistent) -> when {
+        Ok(_) { "chunks" }
+        Err(error) { kindName(error.kind) }
+    } => chunks
+    responses -> chunkedResponse("GET", http.Version.Http11, 200, "OK", response.ConnectionMode.Persistent)? => chunkedWriter
+    chunkedWriter -> finish? => chunkedHead
+    [UInt8; ~] => bytes!
+    append(bytes!, method)
+    append(bytes!, " / HTTP/1.1\r\n\r\n")
+    parser -> parseRequestBytes(bytes!)? => incoming
+    chunkedHead -> accepts(incoming) -> if { "accepted" } else { "not accepted" } => accepted
+    "  $written, $chunks, $accepted" -> println
+    Result<Unit, http.Error>.Ok
+}
+
+# Builds a response with some Upgrade fields and shows the head or the error.
+offer maxHeadBytes: Int, maxFieldCount: Int, status: Int, version: http.Version, mode: response.ConnectionMode, count: Int -> Unit uses Console {
+    offering(maxHeadBytes, maxFieldCount, status, version, mode, count) -> when {
+        Ok(head) { showBytes("", head.bytes) }
+        Err(error) { "$status with $count Upgrade within $maxHeadBytes bytes and $maxFieldCount fields: $(kindName(error.kind)) at $(error.offset)" -> println }
+    }
+}
+
+offering maxHeadBytes: Int, maxFieldCount: Int, status: Int, version: http.Version, mode: response.ConnectionMode, count: Int -> Result<response.ResponseHead, http.Error> {
+    response.ResponseLimits {
+        maxHeadBytes: maxHeadBytes
+        maxFieldCount: maxFieldCount
+        maxFieldNameBytes: 64
+        maxFieldValueBytes: 256
+    } -> policy? => policy
+    policy -> response("GET", version, status, "", 0, mode)? => writer!
+    0 => index!
+    index! < count -> while {
+        writer! -> field("Upgrade", "websocket")?
+        index! + 1 => index!
+    }
+    writer! -> finish
+}
+
+# Builds a request with one optional field and shows the head or the error.
+send policy: request.RequestPolicy, method: Text, target: request.RequestTarget, authority: Text, length: UIntSize, name: Text, value: Text -> Unit uses Console {
+    build(policy, method, target, authority, length, name, value) -> when {
+        Ok(head) {
+            head -> responseSemantics -> when {
+                Standard { "" }
+                Head { "(no content follows) " }
+                Connect { "(a tunnel follows) " }
+            } => semantics
+            showBytes(semantics, head.bytes)
+        }
+        Err(error) { "$method $authority with length $length and field [$name]: $(kindName(error.kind)) at $(error.offset)" -> println }
+    }
+}
+
+build policy: request.RequestPolicy, method: Text, target: request.RequestTarget, authority: Text, length: UIntSize, name: Text, value: Text -> Result<request.RequestHead, http.Error> {
+    policy -> request(method, target, http.Version.Http11, authority, length, request.ConnectionMode.Persistent)? => writer!
+    (name -> len) > 0 -> if { writer! -> field(name, value)? }
+    writer! -> finish
+}
+
+run: -> Result<Unit, http.Error> uses Console {
+    http.limits(1_024, 256, 16, 64, 512)? => limits
+    http.parser(limits)? => parser
+    body.BodyLimits { maxEncodedBytes: 4_096, maxDecodedBytes: 4_096, maxChunkLineBytes: 64, maxTrailerBytes: 64, maxTrailerFields: 4 } -> policy? => bodies
+    response.ResponseLimits { maxHeadBytes: 512, maxFieldCount: 8, maxFieldNameBytes: 64, maxFieldValueBytes: 256 } -> policy? => responses
+    request.RequestLimits { maxHeadBytes: 512, maxFieldCount: 8, maxFieldNameBytes: 64, maxFieldValueBytes: 256 } -> policy? => requests
+
+    framing(bodies, parser, "Transfer-Encoding: Chunked\r\n")
+    framing(bodies, parser, "Transfer-Encoding: , chunked ,,\r\n")
+    framing(bodies, parser, "Transfer-Encoding: \r\nTransfer-Encoding: chunked\r\n")
+    framing(bodies, parser, "Transfer-Encoding: , ,\r\n")
+    framing(bodies, parser, "Transfer-Encoding:\r\n")
+    framing(bodies, parser, "Transfer-Encoding: gzip, chunked\r\n")
+    framing(bodies, parser, "Transfer-Encoding: gzip\r\n")
+    framing(bodies, parser, "Transfer-Encoding: xchunked\r\n")
+    framing(bodies, parser, "Transfer-Encoding: chunked;a=b\r\n")
+    framing(bodies, parser, "Transfer-Encoding: chunked chunked\r\n")
+    framing(bodies, parser, "Transfer-Encoding: chunked, chunked\r\n")
+    framing(bodies, parser, "Transfer-Encoding: chunked, gzip\r\n")
+    framing(bodies, parser, "Transfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n")
+    framing(bodies, parser, "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n")
+    framing(bodies, parser, "Transfer-Encoding: chunked\r\nContent-Length: 5\r\n")
+    framing(bodies, parser, "Content-Length: 5\r\nTransfer-Encoding: gzip\r\n")
+    framing(bodies, parser, "Content-Length: 4096\r\n")
+    framing(bodies, parser, "Content-Length: 4097\r\n")
+    framing(bodies, parser, "Content-Length: 99999999999999999999\r\n")
+    framing(bodies, parser, "Content-Length: 99999999999999999999x\r\n")
+    framing(bodies, parser, "Content-Length: 4097\r\nContent-Length: 1\r\n")
+    framing(bodies, parser, "Content-Length: 4097\r\nTransfer-Encoding: gzip\r\n")
+    framing(bodies, parser, "Content-Length: 4097\r\nTransfer-Encoding: chunked\r\n")
+
+    reply(bodies, responses, parser, "GET")?
+    reply(bodies, responses, parser, "HEAD")?
+    reply(bodies, responses, parser, "head")?
+    reply(bodies, responses, parser, "CONNECT")?
+    reply(bodies, responses, parser, "Connect")?
+    offer(512, 8, 426, http.Version.Http11, response.ConnectionMode.Persistent, 0)
+    offer(512, 8, 426, http.Version.Http11, response.ConnectionMode.Persistent, 1)
+    offer(512, 8, 426, http.Version.Http11, response.ConnectionMode.Persistent, 2)
+    offer(512, 8, 426, http.Version.Http11, response.ConnectionMode.Close, 1)
+    offer(512, 8, 426, http.Version.Http10, response.ConnectionMode.Persistent, 1)
+    offer(512, 8, 101, http.Version.Http11, response.ConnectionMode.Close, 1)
+    offer(77, 3, 426, http.Version.Http11, response.ConnectionMode.Persistent, 1)
+    offer(76, 3, 426, http.Version.Http11, response.ConnectionMode.Persistent, 1)
+    offer(77, 2, 426, http.Version.Http11, response.ConnectionMode.Persistent, 1)
+    responses -> chunkedResponse("GET", http.Version.Http11, 200, "", response.ConnectionMode.Close)? => chunks!
+    chunks! -> field("upgrade", "h2c")?
+    chunks! -> finish? => chunkedOffer
+    chunkedOffer -> intoBytes => chunkedBytes
+    showBytes("", chunkedBytes)
+
+    request.RequestTarget.Origin("/") => root
+    request.RequestTarget.Authority("a.test:443") => tunnel
+    send(requests, "HEAD", root, "a.test", 0, "", "")
+    send(requests, "head", root, "a.test", 0, "", "")
+    send(requests, "CONNECT", tunnel, "a.test:443", 0, "", "")
+    send(requests, "CONNECT", tunnel, "a.test:443", 5, "", "")
+    send(requests, "connect", tunnel, "a.test:443", 0, "", "")
+    send(requests, "connect", root, "a.test", 0, "", "")
+    send(requests, "OPTIONS", request.RequestTarget.Asterisk, "a.test", 0, "", "")
+    send(requests, "options", request.RequestTarget.Asterisk, "a.test", 0, "", "")
+    send(requests, "GET", root, "a.test", 5, "", "")
+    send(requests, "POST", root, "a.test", 0, "", "")
+    send(requests, "PUT", root, "a.test", 0, "", "")
+    send(requests, "PATCH", root, "a.test", 0, "", "")
+    send(requests, "post", root, "a.test", 0, "", "")
+    send(requests, "DELETE", root, "a.test", 0, "", "")
+    send(requests, "TRACE", root, "a.test", 0, "", "")
+    send(requests, "TRACE", root, "a.test", 5, "", "")
+    send(requests, "trace", root, "a.test", 5, "", "")
+    send(requests, "GET", root, "a.test", 0, "TE", "trailers")
+    send(requests, "GET", root, "a.test", 0, "upgrade", "h2c")
+    send(requests, "GET", root, "a.test", 0, "Expect", "100-continue")
+    send(requests, "POST", root, "a.test", 0, "expect", "100-continue")
+    send(requests, "POST", root, "a.test", 5, "Expect", "100-continue")
+    send(requests, "GET", request.RequestTarget.Origin("/é"), "a.test", 0, "", "")
+    Result<Unit, http.Error>.Ok
+}
+
+main {
+    run() -> when {
+        Ok(_) {}
+        Err(error) { "stopped: $(kindName(error.kind)) at $(error.offset)" -> println }
+    }
+}

@@ -48,7 +48,7 @@ foreach ($required in @(
     "public finish: move self",
     "errors.Kind.ConflictingBodyFraming",
     "errors.Kind.DuplicateContentLength",
-    "errors.Kind.IndeterminateRequestBody",
+    "errors.Kind.InvalidTransferEncoding",
     "errors.Kind.MissingChunkDataTerminator",
     "errors.Kind.InvalidBodyRange",
     'spanEqualIgnoreCase(value.start + tokenStart, tokenEnd - tokenStart, "chunked")'
@@ -89,9 +89,10 @@ $fixture = [System.IO.File]::ReadAllText($fixturePath)
 foreach ($required in @(
     "progress.consumed == 3",
     "progress.consumed + 1 == UIntSize(encoded -> len)",
+    'Transfer-Encoding: , \tChunked \t,',
     'Transfer-Encoding: gzip \t, \tchunked',
     'Connection: upgrade \t, \tclose',
-    'Connection: close,',
+    'Connection: , close,,',
     "fieldValueHasToken",
     "ConflictingBodyFraming",
     'responseContext("CONNECT")',

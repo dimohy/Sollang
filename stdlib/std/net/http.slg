@@ -176,6 +176,40 @@ listValueHasToken source: ref file.SourceText, value: Span, expected: Text -> Re
     Result<Bool, Error>.Ok(matched!)
 }
 
+# Whether a comma-separated list holds the element `expected`. The other elements
+# may have parameters, so they can have any form.
+listValueHasElement source: ref file.SourceText, value: Span, expected: Text -> Bool {
+    value.start + value.length => end
+    value.start => elementStart!
+    elementStart! < end -> while {
+        elementStart! => separator!
+        separator! < end and (source -> byte(separator!)) != ','
+            -> while { separator! + 1 => separator! }
+        separator! => elementEnd!
+        elementStart! < elementEnd!
+            and ((source -> byte(elementStart!)) == ' ' or (source -> byte(elementStart!)) == '\t')
+            -> while { elementStart! + 1 => elementStart! }
+        elementStart! < elementEnd!
+            and ((source -> byte(elementEnd! - 1)) == ' ' or (source -> byte(elementEnd! - 1)) == '\t')
+            -> while { elementEnd! - 1 => elementEnd! }
+        source -> asciiEqualIgnoreCase(span(elementStart!, elementEnd!), expected)
+            -> if { true -> return }
+        separator! + 1 => elementStart!
+    }
+    false
+}
+
+# Whether the connection stays open after a message whose Connection fields hold
+# the close or keep-alive option (RFC 9112 section 9.3). The framing of an
+# HTTP/1.0 message with a transfer coding is not reliable (section 6.1).
+persists version: Version, closes: Bool, keepsAlive: Bool, coded: Bool -> Bool {
+    closes -> if { false -> return }
+    version -> when {
+        Http11 { true }
+        Http10 { keepsAlive and not coded }
+    }
+}
+
 # Position of the first byte in [start, end) that is not part of well-formed
 # UTF-8, or `end`.
 invalidTextAt source: ref file.SourceText, start: UIntSize, end: UIntSize -> UIntSize {
@@ -453,30 +487,50 @@ parseResponseSource parser: Parser, source: move file.SourceText -> Result<Respo
     })
 }
 
-# Replaces the obsolete line folding in a buffered response head by spaces, as
-# RFC 9112 section 5.2 requires of a client. `offset` is the position of an
-# ObsoleteLineFolding error. Returns false when that line follows the status line,
-# because it then continues no field.
-public unfoldLines bytes: mut [UInt8; ~], offset: Int -> Bool {
-    0 => index!
-    index! < offset and bytes[index!] != '\n'
-        -> while { index! + 1 => index! }
-    index! + 1 < offset and offset < (bytes -> len)
-        -> unless { false -> return }
-    offset => lineStart!
-    lineStart! < (bytes -> len) -> while {
-        bytes[lineStart!] == '\r' -> if { true -> return }
-        bytes[lineStart!] == ' ' or bytes[lineStart!] == '\t'
-            -> if {
-                ' ' => bytes[lineStart! - 2]
-                ' ' => bytes[lineStart! - 1]
-            }
-        lineStart! => index!
-        index! < (bytes -> len) and bytes[index!] != '\n'
-            -> while { index! + 1 => index! }
-        index! + 1 => lineStart!
+isBlank byte: UInt8 -> Bool => byte == ' ' or byte == '\t'
+
+# Makes one line folding, the line end before `lineStart` with the blanks around
+# it, a row of spaces.
+blank bytes: mut [UInt8; ~], lineStart: Int -> Unit {
+    lineStart - 2 => first!
+    first! > 0 and isBlank(bytes[first! - 1])
+        -> while { first! - 1 => first! }
+    lineStart => end!
+    end! < (bytes -> len) and isBlank(bytes[end!])
+        -> while { end! + 1 => end! }
+    first! => index!
+    index! < end! -> while {
+        ' ' => bytes[index!]
+        index! + 1 => index!
     }
-    true
+}
+
+impl [UInt8; ~] {
+    # Replaces the obsolete line folding in a buffered response head by spaces, as
+    # RFC 9112 section 5.2 requires of a client. `offset` is the position of an
+    # ObsoleteLineFolding error. Returns false when that line follows the status
+    # line, because it then continues no field, or when `offset` is not inside the
+    # head.
+    public unfoldLines: mut self, offset: Int -> Bool {
+        offset < (self -> len) -> unless { false -> return }
+        0 => index!
+        index! < offset and self[index!] != '\n'
+            -> while { index! + 1 => index! }
+        index! + 1 < offset -> unless { false -> return }
+        offset => lineStart!
+        lineStart! < (self -> len) -> while {
+            self[lineStart!] == '\r' -> if { true -> return }
+            isBlank(self[lineStart!]) => folded
+            # A line feed without a carriage return ends no line. It stays, so that
+            # parsing the head again refuses it.
+            folded and self[lineStart! - 2] == '\r' -> if { blank(self, lineStart!) }
+            lineStart! => index!
+            index! < (self -> len) and self[index!] != '\n'
+                -> while { index! + 1 => index! }
+            index! + 1 => lineStart!
+        }
+        true
+    }
 }
 
 impl Parser {
@@ -521,6 +575,45 @@ impl RequestHead {
     public fieldValue: self, index: Int -> Result<Text, Error> => self.source -> spanText(self.fields[index].value, errors.Kind.InvalidFieldValue)
     public fieldValueBytes: self, index: Int -> [UInt8; ~] => self.source -> spanBytes(self.fields[index].value)
     public fieldNameIs: self, index: Int, name: Text -> Bool => self.source -> asciiEqualIgnoreCase(self.fields[index].name, name)
+
+    # Whether the client keeps the connection open after the response to this
+    # request, by the HTTP version and every Connection field.
+    public allowsPersistence: self -> Result<Bool, Error> {
+        false => closes!
+        false => keepsAlive!
+        false => coded!
+        0 => index!
+        index! < (self -> fieldCount) -> while {
+            self -> fieldNameIs(index!, "Connection") -> if {
+                self.source -> listValueHasToken(self.fields[index!].value, "close")? => close
+                self.source -> listValueHasToken(self.fields[index!].value, "keep-alive")? => keepAlive
+                close -> if { true => closes! }
+                keepAlive -> if { true => keepsAlive! }
+            }
+            self -> fieldNameIs(index!, "Transfer-Encoding")
+                -> if { true => coded! }
+            index! + 1 => index!
+        }
+        Result<Bool, Error>.Ok(persists(self.version, closes!, keepsAlive!, coded!))
+    }
+
+    # Whether the client may wait for a 100 (Continue) response before it sends the
+    # content of this request. RFC 9110 section 10.1.1 excludes HTTP/1.0.
+    public expectsContinue: self -> Bool {
+        self.version -> when {
+            Http10 { false -> return }
+            Http11 {}
+        }
+        0 => index!
+        index! < (self -> fieldCount) -> while {
+            self -> fieldNameIs(index!, "Expect") -> if {
+                self.source -> listValueHasElement(self.fields[index!].value, "100-continue")
+                    -> if { true -> return }
+            }
+            index! + 1 => index!
+        }
+        false
+    }
 }
 
 impl ResponseHead {
@@ -553,11 +646,6 @@ impl ResponseHead {
                 -> if { true => coded! }
             index! + 1 => index!
         }
-        closes! -> if { Result<Bool, Error>.Ok(false) -> return }
-        self.version -> when {
-            Http11 { Result<Bool, Error>.Ok(true) }
-            # RFC 9112 section 6.1: the framing of such a message is not reliable.
-            Http10 { Result<Bool, Error>.Ok(keepsAlive! and not coded!) }
-        }
+        Result<Bool, Error>.Ok(persists(self.version, closes!, keepsAlive!, coded!))
     }
 }

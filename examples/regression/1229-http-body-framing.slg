@@ -58,14 +58,34 @@ chunkedWorks policy: body.BodyPolicy, parser: http.Parser -> Bool {
             Ok(valid) { valid }
         }
     } => plain
-    parser -> parseRequest("POST / HTTP/1.1\r\nTransfer-Encoding: gzip \t, \tchunked\r\n\r\n") -> when {
+    parser -> parseRequest("POST / HTTP/1.1\r\nTransfer-Encoding: , \tChunked \t,\r\n\r\n") -> when {
         Err(_) { false }
         Ok(head) => policy -> decodeChunked(head) -> when {
             Err(_) { false }
             Ok(valid) { valid }
         }
-    } => withOws
-    plain and withOws
+    } => sparse
+    plain and sparse
+}
+
+rejected outcome: Result<body.BodyPlan, http.Error> -> Bool => outcome -> when {
+    Ok(_) { false }
+    Err(error) => error.kind -> when {
+        InvalidTransferEncoding { true }
+        else { false }
+    }
+}
+
+rejectsOtherCodings policy: body.BodyPolicy, parser: http.Parser -> Bool {
+    parser -> parseRequest("POST / HTTP/1.1\r\nTransfer-Encoding: gzip \t, \tchunked\r\n\r\n") -> when {
+        Err(_) { false }
+        Ok(head) { policy -> request(head) -> rejected }
+    } => incoming
+    parser -> parseResponse("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n") -> when {
+        Err(_) { false }
+        Ok(head) { policy -> responseContext("GET") -> plan(head) -> rejected }
+    } => outgoing
+    incoming and outgoing
 }
 
 rejectsConflict policy: body.BodyPolicy, parser: http.Parser -> Bool {
@@ -148,6 +168,7 @@ main {
                 Ok(policy) {
                     policy -> fixedLengthWorks(parser) => fixed
                     policy -> chunkedWorks(parser) => chunked
+                    policy -> rejectsOtherCodings(parser) => codings
                     policy -> rejectsConflict(parser) => conflict
                     policy -> responseRules(parser) => responses
                     connectionTokensWork(parser) -> when {
@@ -156,6 +177,7 @@ main {
                     } => connectionTokens
                     fixed
                         and chunked
+                        and codings
                         and conflict
                         and responses
                         and connectionTokens

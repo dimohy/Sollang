@@ -13,8 +13,9 @@ import std.time as time
 
 # Synchronous HTTP/1.1 connection owner. One Client can have only one
 # outstanding Exchange, and only a completely consumed response can return a
-# reusable Client. DNS, TLS, redirects, decompression, and protocol downgrade
-# remain explicit later layers.
+# reusable Client. Interim responses are skipped and obsolete line folding is
+# replaced by spaces in every receive path. DNS, TLS, redirects, decompression,
+# and protocol downgrade remain explicit later layers.
 public struct ClientOptions {
     public endpoint: net.Endpoint
     public parser: http.Parser
@@ -75,6 +76,8 @@ public struct Client {
     public maxHeadBytes: Int
     public bodyBufferBytes: Int
     origin: Option<Origin>
+    # Set when a Pool has just checked the connection for its next request.
+    checked: Bool
 }
 
 public struct Exchange {
@@ -109,8 +112,32 @@ public struct AsyncHeadReader {
     parser: http.Parser
     bodyPolicy: body.BodyPolicy
     maxHeadBytes: Int
+    receiveBytes: Int
+    skipped: Int
     semantics: request.ResponseSemantics
     requestConnection: request.ConnectionMode
+}
+
+enum HeadProgress {
+    # The number of interim responses that have been skipped.
+    NeedMore(Int)
+    Ready(http.ResponseHead)
+}
+
+# What a connection without a request in flight has to report.
+enum IdleState {
+    Quiet
+    Failed(Error)
+}
+
+# What the server has said about the content of a request before it has all of it.
+enum Answer {
+    # There is no final response head yet.
+    Pending
+    # The server can go on to read the content.
+    Begun
+    # The server does not want the rest of the content.
+    Refused
 }
 
 public struct AsyncRequestWriter {
@@ -232,17 +259,24 @@ impl PoolOptions {
 impl Pool {
     public idleCount: self -> Int => self.idle -> len
 
-    takeIdle: mut self, endpoint: net.Endpoint, head: ref request.RequestHead -> Option<Client> {
+    # Takes the most recent idle connection of this origin that is still usable.
+    # A connection that the server closed, wrote to without a request, or that
+    # failed is closed.
+    takeIdle: mut self, endpoint: net.Endpoint, head: ref request.RequestHead -> Option<Client> uses Network {
         (self.idle -> len) - 1 => index!
         index! >= 0 -> while {
             self.idle[index!] -> matchesPoolOrigin(endpoint, head)
                 -> if {
                     self.idle -> take(index!) => client!
-                    self.options.parser => client!.parser
-                    self.options.bodyPolicy => client!.bodyPolicy
-                    self.options.maxHeadBytes => client!.maxHeadBytes
-                    self.options.bodyBufferBytes => client!.bodyBufferBytes
-                    Option<Client>.Some(client!) -> return
+                    client! -> isQuiet -> if {
+                        true => client!.checked
+                        self.options.parser => client!.parser
+                        self.options.bodyPolicy => client!.bodyPolicy
+                        self.options.maxHeadBytes => client!.maxHeadBytes
+                        self.options.bodyBufferBytes => client!.bodyBufferBytes
+                        Option<Client>.Some(client!) -> return
+                    }
+                    client! -> close
                 }
             index! - 1 => index!
         }
@@ -346,6 +380,25 @@ responsePlan policy: body.BodyPolicy, semantics: request.ResponseSemantics, head
     }
 }
 
+# The value of a socket option for a wait of `left`. An option holds a limited
+# number of milliseconds, so one wait without any progress ends after 24 days,
+# even when the deadline is later.
+socketTimeout left: time.Duration -> Option<time.Duration> => time.hours(576) -> when {
+    Ok(longest) => (left -> asMilliseconds) > (longest -> asMilliseconds)
+        -> if { Option<time.Duration>.Some(longest) } else { Option<time.Duration>.Some(left) }
+    Err(_) { Option<time.Duration>.Some(left) }
+}
+
+# Whether a timed socket call ended without a result because the process was
+# stopped and resumed, which Linux reports. The call can be repeated.
+wasInterrupted error: Error -> Bool => error -> when {
+    Socket(cause) => cause.kind -> when {
+        Interrupted { true }
+        else { false }
+    }
+    else { false }
+}
+
 impl IoControl {
     remaining: self -> Result<time.Duration, Error> uses Clock {
         self.cancellation.requested -> if {
@@ -374,51 +427,125 @@ impl IoControl {
         }
     }
 
-    sendAll: self, transport: ref socket.TcpStream, bytes: ref [UInt8; ~] -> Result<Unit, Error> uses Network, Clock {
+    sendFrom: self, transport: ref socket.TcpStream, bytes: ref [UInt8; ~], start: UIntSize -> Result<Unit, Error> uses Network, Clock {
         UIntSize(bytes -> len) => length
-        UIntSize(0) => offset!
+        start => offset!
         offset! < length -> while {
             self -> remaining? => wait
-            transport -> setWriteTimeout(Option<time.Duration>.Some(wait)) -> socketSuccess?
+            transport -> setWriteTimeout(socketTimeout(wait)) -> socketSuccess?
             # Check the deadline between bounded writes even when the socket
             # accepts large ranges into its send queue without waiting.
             length - offset! => pending
             pending > 1_048_576 -> if { UIntSize(1_048_576) } else { pending } => count
             transport -> sendRange(bytes, offset!, count) -> when {
-                Err(error) { Result<Unit, Error>.Err(self -> transportError(model.Error.Socket(error))) -> return }
-                Ok(sent) { sent }
-            } => sent
-            sent == 0 -> if {
-                Result<Unit, Error>.Err(model.Error.Socket(socket.SocketError {
-                    kind: socket.SocketErrorKind.WriteZero
-                    code: 0
-                })) -> return
+                Err(cause) {
+                    model.Error.Socket(cause) => error
+                    wasInterrupted(error)
+                        -> unless { Result<Unit, Error>.Err(self -> transportError(error)) -> return }
+                }
+                Ok(sent) {
+                    sent == 0 -> if {
+                        Result<Unit, Error>.Err(model.Error.Socket(socket.SocketError {
+                            kind: socket.SocketErrorKind.WriteZero
+                            code: 0
+                        })) -> return
+                    }
+                    offset! + sent => offset!
+                }
             }
-            offset! + sent => offset!
         }
         Result<Unit, Error>.Ok
     }
-}
 
-parseResponseHead parser: http.Parser, bytes: ref [UInt8; ~], maxHeadBytes: Int -> Result<Option<http.ResponseHead>, Error> {
-    parser -> parseResponseBytes(bytes) -> when {
-        Ok(head) {
-            head.status >= 100 and head.status < 200 -> if {
-                Result<Option<http.ResponseHead>, Error>.Err(model.Error.InformationalResponseUnsupported) -> return
-            }
-            Result<Option<http.ResponseHead>, Error>.Ok(Option<http.ResponseHead>.Some(head))
-        }
-        Err(error) => error.kind -> when {
-            UnexpectedEnd {
-                UIntSize(bytes -> len) >= UIntSize(maxHeadBytes)
-                    -> if {
-                        Result<Option<http.ResponseHead>, Error>.Err(httpError(errors.Kind.HeadLimitExceeded, UIntSize(maxHeadBytes))) -> return
-                    }
-                Result<Option<http.ResponseHead>, Error>.Ok(Option<http.ResponseHead>.None)
-            }
-            else { Result<Option<http.ResponseHead>, Error>.Err(model.Error.Http(error)) }
+    # Sends a small piece when there is room for it within a moment, and returns its
+    # size or 0. A writable socket takes it without waiting for the peer.
+    sendPiece: self, transport: ref socket.TcpStream, bytes: ref [UInt8; ~], start: UIntSize -> Result<UIntSize, Error> uses Network, Clock {
+        self -> remaining? => left
+        time.milliseconds(maxUnwatchedMillis()) -> when {
+            Err(error) { Result<UIntSize, Error>.Err(model.Error.Deadline(error)) -> return }
+            Ok(value) { value }
+        } => moment
+        (left -> asMilliseconds) < maxUnwatchedMillis()
+            -> if { left } else { moment } => wait
+        transport -> poll(socket.PollMode.Write, Option<time.Duration>.Some(wait)) -> when {
+            Err(cause) { sendOutcome(self, cause) -> return }
+            Ok(ready) { ready }
+        } -> unless { Result<UIntSize, Error>.Ok(0) -> return }
+        transport -> setWriteTimeout(socketTimeout(left)) -> socketSuccess?
+        UIntSize(bytes -> len) - start => pending
+        pending > maxUnwatchedBytes() -> if { maxUnwatchedBytes() } else { pending } => count
+        transport -> sendRange(bytes, start, count) -> when {
+            Err(cause) { sendOutcome(self, cause) }
+            Ok(sent) => sent == 0 -> if {
+                Result<UIntSize, Error>.Err(model.Error.Socket(socket.SocketError {
+                    kind: socket.SocketErrorKind.WriteZero
+                    code: 0
+                }))
+            } else { Result<UIntSize, Error>.Ok(sent) }
         }
     }
+}
+
+# Nothing was sent. An interrupted call can be repeated.
+sendOutcome control: IoControl, cause: socket.SocketError -> Result<UIntSize, Error> uses Clock {
+    model.Error.Socket(cause) => error
+    wasInterrupted(error)
+        -> if { Result<UIntSize, Error>.Ok(0) } else { Result<UIntSize, Error>.Err(control -> transportError(error)) }
+}
+
+# How many milliseconds a client waits for room, and how much of the content it sends,
+# before it looks for an answer again.
+maxUnwatchedMillis: -> Long => 100
+
+maxUnwatchedBytes: -> UIntSize => 16_384
+
+# The most interim responses that one request may receive.
+maxInterimResponses: -> Int => 32
+
+# Removes the first `count` bytes and keeps the capacity.
+dropFront bytes: mut [UInt8; ~], count: Int -> Unit {
+    (bytes -> len) - count => kept
+    0 => index!
+    index! < kept -> while {
+        bytes[count + index!] => bytes[index!]
+        index! + 1 => index!
+    }
+    (bytes -> len) > kept -> while { bytes -> take((bytes -> len) - 1) => removed }
+}
+
+# Looks for the final response head at the start of `bytes`. Interim responses in
+# front of it are removed. 101 is an error because no request asks for an upgrade.
+# Obsolete line folding becomes spaces, so the positions of all bytes stay valid.
+finalHead parser: http.Parser, bytes: mut [UInt8; ~], skipped: Int, maxHeadBytes: Int -> Result<HeadProgress, Error> {
+    skipped => interim!
+    true -> while {
+        parser -> parseResponseBytes(bytes) -> when {
+            Ok(head) {
+                head.status >= 100 and head.status < 200
+                    -> unless { Result<HeadProgress, Error>.Ok(model.HeadProgress.Ready(head)) -> return }
+                head.status == 101 or interim! >= maxInterimResponses()
+                    -> if {
+                        Result<HeadProgress, Error>.Err(model.Error.InformationalResponseUnsupported) -> return
+                    }
+                interim! + 1 => interim!
+                dropFront(bytes, Int(head.bodyStart))
+            }
+            Err(error) => error.kind -> when {
+                UnexpectedEnd {
+                    (bytes -> len) >= maxHeadBytes -> if {
+                        Result<HeadProgress, Error>.Err(httpError(errors.Kind.HeadLimitExceeded, UIntSize(maxHeadBytes))) -> return
+                    }
+                    Result<HeadProgress, Error>.Ok(model.HeadProgress.NeedMore(interim!)) -> return
+                }
+                ObsoleteLineFolding {
+                    bytes -> http.unfoldLines(Int(error.offset))
+                        -> unless { Result<HeadProgress, Error>.Err(model.Error.Http(error)) -> return }
+                }
+                else { Result<HeadProgress, Error>.Err(model.Error.Http(error)) -> return }
+            }
+        }
+    }
+    Result<HeadProgress, Error>.Err(model.Error.PeerClosed)
 }
 
 responseFromHead state: move Exchange, bytes: move [UInt8; ~], head: move http.ResponseHead -> Response {
@@ -465,14 +592,16 @@ readResponseFresh exchange: move Exchange -> Result<Response, Error> uses Networ
     exchange => state
     [UInt8; ~] => bytes!
     bytes! -> reserve(state.maxHeadBytes)
+    0 => skipped!
     true -> while {
-        parseResponseHead(state.parser, bytes!, state.maxHeadBytes)? => candidate
+        finalHead(state.parser, bytes!, skipped!, state.maxHeadBytes)? => candidate
         candidate -> when {
-            Some(head) {
+            Ready(head) {
                 responseFromHead(state, bytes!, head) => response
                 Result<Response, Error>.Ok(response) -> return
             }
-            None {
+            NeedMore(count) {
+                count => skipped!
                 receiveHeadBytes(state.transport, bytes!)?
             }
         }
@@ -490,6 +619,14 @@ impl ClientOptions {
         maxHeadBytes: self.maxHeadBytes
         bodyBufferBytes: self.bodyBufferBytes
         origin: Option<Origin>.None
+        checked: false
+    }
+
+    # A request head and its content are sent separately, and the content must
+    # not wait until the peer has acknowledged the head.
+    prepared: self, transport: move socket.TcpStream -> Client uses Network {
+        transport -> setNoDelay(true) => ignored
+        self -> withTransport(transport)
     }
 
     public connect: self -> Result<Client, Error> uses Network {
@@ -497,7 +634,7 @@ impl ClientOptions {
         self.endpoint -> connect -> when {
             Err(error) { Result<Client, Error>.Err(model.Error.Socket(error)) }
             Ok(transport) {
-                self -> withTransport(transport) => client
+                self -> prepared(transport) => client
                 Result<Client, Error>.Ok(client)
             }
         }
@@ -509,7 +646,7 @@ impl ClientOptions {
         self.endpoint -> connectWithin(wait) -> when {
             Err(error) { Result<Client, Error>.Err(control -> transportError(model.Error.Socket(error))) }
             Ok(transport) {
-                self -> withTransport(transport) => client
+                self -> prepared(transport) => client
                 Result<Client, Error>.Ok(client)
             }
         }
@@ -536,6 +673,108 @@ impl Client {
             Err(error) { Result<net.Endpoint, Error>.Err(model.Error.Socket(error)) }
             Ok(endpoint) { Result<net.Endpoint, Error>.Ok(endpoint) }
         }
+    }
+
+    # Looks at a connection without a request in flight, without waiting. Nothing
+    # may arrive on it, so waiting data and an end are both failures.
+    idleState: self -> IdleState uses Network {
+        time.milliseconds(0) -> when {
+            Err(error) { model.IdleState.Failed(model.Error.Deadline(error)) -> return }
+            Ok(value) { value }
+        } => now
+        self.transport -> poll(socket.PollMode.Read, Option<time.Duration>.Some(now)) -> when {
+            Err(error) { model.IdleState.Failed(model.Error.Socket(error)) -> return }
+            Ok(value) { value }
+        } -> unless { model.IdleState.Quiet -> return }
+        [UInt8; ~] => probe!
+        probe! -> reserve(1)
+        self.transport -> peekInto(probe!) -> when {
+            Err(error) { model.IdleState.Failed(model.Error.Socket(error)) }
+            Ok(count) => count == 0 -> if {
+                model.IdleState.Failed(model.Error.PeerClosed)
+            } else { model.IdleState.Failed(model.Error.UnexpectedResponseBytes) }
+        }
+    }
+
+    isQuiet: self -> Bool uses Network => self -> idleState -> when {
+        Quiet { true }
+        Failed(_) { false }
+    }
+
+    # Fails when the connection cannot carry a request. What arrived before the
+    # request does not answer it (RFC 9112 section 9.2), also when it is the first.
+    checkQuiet: self -> Result<Unit, Error> uses Network {
+        self.checked -> if { Result<Unit, Error>.Ok -> return }
+        self -> idleState -> when {
+            Quiet { Result<Unit, Error>.Ok }
+            Failed(error) { Result<Unit, Error>.Err(error) }
+        }
+    }
+
+    # Looks for an answer to the request that is being sent, without waiting. It stays
+    # in the socket. A server that answers with a status of 300 or above and closes
+    # the connection does not want the rest of the content (RFC 9112 section 9.5).
+    earlyAnswer: self -> Result<Answer, Error> uses Network {
+        self -> idleState -> when {
+            Quiet { Result<Answer, Error>.Ok(model.Answer.Pending) -> return }
+            Failed(error) => error -> when {
+                UnexpectedResponseBytes {}
+                else { Result<Answer, Error>.Err(error) -> return }
+            }
+        }
+        [UInt8; ~] => seen!
+        seen! -> reserve(self.maxHeadBytes)
+        self.transport -> peekInto(seen!) -> when {
+            Err(error) { Result<Answer, Error>.Err(model.Error.Socket(error)) -> return }
+            Ok(count) { count }
+        } => arrived
+        arrived == 0 -> if { Result<Answer, Error>.Ok(model.Answer.Pending) -> return }
+        finalHead(self.parser, seen!, 0, self.maxHeadBytes)? -> when {
+            NeedMore(_) { Result<Answer, Error>.Ok(model.Answer.Pending) }
+            Ready(head) {
+                head -> allowsPersistence -> when {
+                    Ok(value) { value }
+                    Err(_) { false }
+                } => isLasting
+                isLasting or head.status < 300
+                    -> if { model.Answer.Begun } else { model.Answer.Refused } => answer
+                Result<Answer, Error>.Ok(answer)
+            }
+        }
+    }
+
+    # Sends the content, but not the rest of one that the server refuses. Returns
+    # whether everything was sent.
+    sendContent: self, content: ref [UInt8; ~], control: IoControl -> Result<Bool, Error> uses Network, Clock {
+        UIntSize(content -> len) => length
+        UIntSize(0) => offset!
+        offset! < length -> while {
+            self -> earlyAnswer? -> when {
+                Pending {}
+                Begun {
+                    control -> sendFrom(self.transport, content, offset!)?
+                    Result<Bool, Error>.Ok(true) -> return
+                }
+                Refused { Result<Bool, Error>.Ok(false) -> return }
+            }
+            control -> sendPiece(self.transport, content, offset!) -> when {
+                Ok(count) { offset! + count => offset! }
+                Err(error) {
+                    # The answer of a server that has closed the connection may be there.
+                    self -> wasRefused -> if { Result<Bool, Error>.Ok(false) -> return }
+                    Result<Bool, Error>.Err(error) -> return
+                }
+            }
+        }
+        Result<Bool, Error>.Ok(true)
+    }
+
+    wasRefused: self -> Bool uses Network => self -> earlyAnswer -> when {
+        Ok(answer) => answer -> when {
+            Refused { true }
+            else { false }
+        }
+        Err(_) { false }
     }
 
     prepareHead: self, head: move request.RequestHead, length: UIntSize -> Result<OutgoingHead, Error> {
@@ -569,8 +808,12 @@ impl Client {
         }
     }
 
+    # The connection is checked first. Data that arrived without a request is
+    # UnexpectedResponseBytes, and an end of the connection is PeerClosed. In both
+    # cases nothing is sent.
     public send: move self, head: move request.RequestHead, content: ref [UInt8; ~] -> Result<Exchange, Error> uses Network {
         self -> prepareHead(head, UIntSize(content -> len))? => outgoing
+        self -> checkQuiet?
         self.transport -> sendAll(outgoing.bytes) -> socketSuccess?
         self.transport -> sendAll(content) -> socketSuccess?
         self -> intoExchange(outgoing.semantics, outgoing.connection) => exchange
@@ -578,20 +821,27 @@ impl Client {
     }
 
     # One deadline covers the already-connected request head and body, even
-    # when the transport accepts less than the requested range.
+    # when the transport accepts less than the requested range. The rest of
+    # `content` is not sent when the server answers with a status of 300 or above
+    # and closes the connection. The other ways to send do not look for such an
+    # answer and can fail then.
     public sendBefore: move self, head: move request.RequestHead, content: ref [UInt8; ~], control: IoControl -> Result<Exchange, Error> uses Network, Clock {
         self -> prepareHead(head, UIntSize(content -> len))? => outgoing
+        self -> checkQuiet?
         self.transport -> currentWriteTimeout? => previous
-        control -> sendAll(self.transport, outgoing.bytes)?
-        control -> sendAll(self.transport, content)?
+        control -> sendFrom(self.transport, outgoing.bytes, 0)?
+        self -> sendContent(content, control)? => isComplete
         self.transport -> setWriteTimeout(previous) -> socketSuccess?
-        self -> intoExchange(outgoing.semantics, outgoing.connection) => exchange
+        isComplete
+            -> if { outgoing.connection } else { request.ConnectionMode.Close } => connection
+        self -> intoExchange(outgoing.semantics, connection) => exchange
         Result<Exchange, Error>.Ok(exchange)
     }
 
     public beginSend: move self, head: move request.RequestHead, content: move [UInt8; ~], cancellation: asyncio.Cancellation -> Result<AsyncRequestWriter, Error> uses Network {
         UIntSize(content -> len) => length
         self -> prepareHead(head, length)? => outgoing
+        self -> checkQuiet?
         self -> intoExchange(outgoing.semantics, outgoing.connection) => exchange
         exchange -> beginReceive(cancellation)? => reader
         Result<AsyncRequestWriter, Error>.Ok(AsyncRequestWriter {
@@ -650,6 +900,8 @@ impl AsyncRequestWriter {
         reader.parser => parser
         reader.bodyPolicy => bodyPolicy
         reader.maxHeadBytes => maxHeadBytes
+        reader.receiveBytes => receiveBytes
+        reader.skipped => skipped
         reader.semantics => semantics
         reader.requestConnection => requestConnection
         reader.bytes => bytes
@@ -668,6 +920,8 @@ impl AsyncRequestWriter {
             parser: parser
             bodyPolicy: bodyPolicy
             maxHeadBytes: maxHeadBytes
+            receiveBytes: receiveBytes
+            skipped: skipped
             semantics: semantics
             requestConnection: requestConnection
         } => next
@@ -703,15 +957,19 @@ impl AsyncHeadReader {
         self.parser => parser
         self.bodyPolicy => bodyPolicy
         self.maxHeadBytes => maxHeadBytes
+        self.receiveBytes => receiveBytes
+        self.skipped => skipped
         self.semantics => semantics
         self.requestConnection => requestConnection
         self.bytes => bytes!
         self.scratch => scratch!
         self.channel => channel
         maxHeadBytes - (bytes! -> len) => remaining
-        (scratch! -> len) > remaining -> while {
+        remaining < receiveBytes -> if { remaining } else { receiveBytes } => window
+        (scratch! -> len) > window -> while {
             scratch! -> take((scratch! -> len) - 1) => removed
         }
+        (scratch! -> len) < window -> while { scratch! -> push(0) }
         channel -> readIntoAsync(scratch!, asyncio.Cancellation { requested: false }) => waiting
         waiting -> await => completion
         completion -> responseFragment? => read
@@ -723,9 +981,9 @@ impl AsyncHeadReader {
             bytes! -> push(returnedScratch[index!])
             index! + 1 => index!
         }
-        parseResponseHead(parser, bytes!, maxHeadBytes)? => candidate
+        finalHead(parser, bytes!, skipped, maxHeadBytes)? => candidate
         candidate -> when {
-            Some(head) {
+            Ready(head) {
                 Result<AsyncHeadProgress, Error>.Ok(AsyncHeadProgress.Ready(AsyncResponse {
                     channel: returnedChannel
                     bytes: bytes!
@@ -735,7 +993,7 @@ impl AsyncHeadReader {
                     requestConnection: requestConnection
                 }))
             }
-            None {
+            NeedMore(interim) {
                 Result<AsyncHeadProgress, Error>.Ok(AsyncHeadProgress.NeedMore(AsyncHeadReader {
                     channel: returnedChannel
                     bytes: bytes!
@@ -743,6 +1001,8 @@ impl AsyncHeadReader {
                     parser: parser
                     bodyPolicy: bodyPolicy
                     maxHeadBytes: maxHeadBytes
+                    receiveBytes: receiveBytes
+                    skipped: interim
                     semantics: semantics
                     requestConnection: requestConnection
                 }))
@@ -771,6 +1031,8 @@ impl Exchange {
             parser: self.parser
             bodyPolicy: self.bodyPolicy
             maxHeadBytes: self.maxHeadBytes
+            receiveBytes: capacity
+            skipped: 0
             semantics: self.semantics
             requestConnection: self.requestConnection
         })
@@ -782,19 +1044,22 @@ impl Exchange {
         state.transport -> currentReadTimeout? => previous
         [UInt8; ~] => bytes!
         bytes! -> reserve(state.maxHeadBytes)
+        0 => skipped!
         true -> while {
             control -> remaining? => wait
-            parseResponseHead(state.parser, bytes!, state.maxHeadBytes)? => candidate
+            finalHead(state.parser, bytes!, skipped!, state.maxHeadBytes)? => candidate
             candidate -> when {
-                Some(head) {
+                Ready(head) {
                     state.transport -> setReadTimeout(previous) -> socketSuccess?
                     responseFromHead(state, bytes!, head) => response
                     Result<Response, Error>.Ok(response) -> return
                 }
-                None {
-                    state.transport -> setReadTimeout(Option<time.Duration>.Some(wait)) -> socketSuccess?
+                NeedMore(count) {
+                    count => skipped!
+                    state.transport -> setReadTimeout(socketTimeout(wait)) -> socketSuccess?
                     receiveHeadBytes(state.transport, bytes!) -> when {
-                        Err(error) { Result<Unit, Error>.Err(control -> transportError(error)) }
+                        Err(error) => wasInterrupted(error)
+                            -> if { Result<Unit, Error>.Ok } else { Result<Unit, Error>.Err(control -> transportError(error)) }
                         Ok(_) { Result<Unit, Error>.Ok }
                     } => received
                     received?
@@ -977,18 +1242,26 @@ impl AsyncBodyReader {
 impl ResponseBody {
     # Failure consumes the response reader and closes its transport.
     public readIntoBefore: move self, output: mut [UInt8; ~], control: IoControl -> Result<BodyRead, Error> uses Network, Clock {
-        control -> remaining? => wait
         self => reader!
         reader!.transport -> currentReadTimeout? => previous
-        reader!.transport -> setReadTimeout(Option<time.Duration>.Some(wait)) -> socketSuccess?
-        reader! -> readInto(output) -> when {
-            Err(error) { Result<BodyRead, Error>.Err(control -> transportError(error)) -> return }
-            Ok(progress) { progress }
-        } => progress
-        reader!.transport -> setReadTimeout(previous) -> socketSuccess?
-        Result<BodyRead, Error>.Ok(BodyRead { reader: reader!, progress: progress })
+        true -> while {
+            control -> remaining? => wait
+            reader!.transport -> setReadTimeout(socketTimeout(wait)) -> socketSuccess?
+            reader! -> readInto(output) -> when {
+                Err(error) {
+                    wasInterrupted(error)
+                        -> unless { Result<BodyRead, Error>.Err(control -> transportError(error)) -> return }
+                }
+                Ok(progress) {
+                    reader!.transport -> setReadTimeout(previous) -> socketSuccess?
+                    Result<BodyRead, Error>.Ok(BodyRead { reader: reader!, progress: progress }) -> return
+                }
+            }
+        }
+        Result<BodyRead, Error>.Err(model.Error.PeerClosed)
     }
 
+    # Appends decoded body bytes to `output`, at most one buffer per call.
     public readInto: mut self, output: mut [UInt8; ~] -> Result<body.BodyProgress, Error> uses Network {
         self.bodyCursor < UIntSize(self.bytes -> len)
             -> if {
@@ -1065,6 +1338,7 @@ impl ResponseBody {
                 maxHeadBytes: self.maxHeadBytes
                 bodyBufferBytes: self.bodyBufferBytes
                 origin: self.origin
+                checked: false
             })) -> return
         }
         self.transport -> close

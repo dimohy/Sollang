@@ -1,0 +1,362 @@
+import std.net as net
+import std.net.http as http
+import std.net.http.body as body
+import std.net.http.error as errors
+import std.net.http.response as response
+import std.net.http.server as server
+import std.net.socket as socket
+import std.time as time
+import sys.file
+import sys.runtime as runtime
+
+# A plain HTTP server for run.py, configured by seven 32-bit integers in
+# case.bin. It asks for a persistent connection in every response except for
+# /close and /now, so the library alone decides when a connection ends. Each
+# response names the method, the target, the length and the digest of its own
+# request. /now is answered before the content is read. When `drainMillis` is not
+# zero, the last connection is one that a drain with that much time ends.
+# For /get, /head and /early it makes a mistake that the library must stop: it
+# answers as if the method were GET or HEAD, or with a response that is not the
+# final one.
+
+struct Case {
+    maxHeadBytes: Int
+    receiveBytes: Int
+    maxBodyBytes: Int
+    maxLineBytes: Int
+    connections: Int
+    verbose: Int
+    drainMillis: Int
+}
+
+struct Settings {
+    responses: response.ResponsePolicy
+    bodies: body.BodyPolicy
+    receiveBytes: Int
+    verbose: Bool
+}
+
+say text: Text -> Unit uses Console {
+    text -> println
+    # run.py reads the lines while the server runs.
+    runtime.flushStandardOutput()
+}
+
+kindName kind: errors.Kind -> Text => kind -> when {
+    HeadLimitExceeded { "HeadLimitExceeded" }
+    BodyLimitExceeded { "BodyLimitExceeded" }
+    ChunkLineLimitExceeded { "ChunkLineLimitExceeded" }
+    ConflictingBodyFraming { "ConflictingBodyFraming" }
+    InvalidAuthority { "InvalidAuthority" }
+    InvalidChunkSize { "InvalidChunkSize" }
+    InvalidMethod { "InvalidMethod" }
+    InvalidStatus { "InvalidStatus" }
+    InvalidTrailer { "InvalidTrailer" }
+    InvalidTransferEncoding { "InvalidTransferEncoding" }
+    MissingChunkDataTerminator { "MissingChunkDataTerminator" }
+    ResponseBodyNotAllowed { "ResponseBodyNotAllowed" }
+    else { "other" }
+}
+
+impl Settings {
+    note: self, text: Text -> Unit uses Console {
+        self.verbose -> if { say(text) }
+    }
+
+    report: self, label: Text, error: server.Error -> Unit uses Console {
+        error -> when {
+            Http(cause) { self -> note("$label=$(kindName(cause.kind))") }
+            Socket(cause) { self -> note("$label=socket") }
+            PeerClosed { self -> note("$label=peer-closed") }
+            InvalidBodyBufferSize { self -> note("$label=buffer-size") }
+            BodyAlreadyRead { self -> note("$label=already-read") }
+            BodyNotComplete { self -> note("$label=body-not-complete") }
+            BodyLengthMismatch { self -> note("$label=body-length") }
+            DiscontiguousLeftover { self -> note("$label=discontiguous") }
+            TunnelUnavailable { self -> note("$label=tunnel") }
+        }
+    }
+}
+
+integerAt bytes: [UInt8], at: Int -> Int {
+    Int(bytes[at]) + Int(bytes[at + 1]) * 256 + Int(bytes[at + 2]) * 65_536 + Int(bytes[at + 3]) * 16_777_216
+}
+
+load path: Text, size: Int -> [UInt8; ~] uses File {
+    [UInt8; ~] => bytes!
+    0 => index!
+    index! < size -> while {
+        bytes! -> push(0)
+        index! + 1 => index!
+    }
+    path -> file.openRead -> when {
+        Ok(source) {
+            source -> readIntoAt(bytes!, 0) -> when {
+                Ok(count) {}
+                Err(_) {}
+            }
+        }
+        Err(_) {}
+    }
+    bytes!
+}
+
+digest bytes: [UInt8] -> Int {
+    1 => value!
+    0 => index!
+    index! < (bytes -> len) -> while {
+        (value! * 31 + Int(bytes[index!])) % 1_000_003 => value!
+        index! + 1 => index!
+    }
+    value!
+}
+
+appendDecimal output: mut [UInt8; ~], value: Int -> Unit {
+    value >= 10 -> if { appendDecimal(output, value / 10) }
+    output -> push(UInt8(value % 10) + '0')
+}
+
+readBody request: move server.Request, settings: Settings, content: mut [UInt8; ~] -> Result<server.Request, server.Error> uses Network {
+    request -> openBody(settings.bodies, settings.receiveBytes)? => reader!
+    true => reading!
+    reading! -> while {
+        reader! -> readInto(content)? => progress
+        progress.complete -> if { false => reading! }
+    }
+    reader! -> finish
+}
+
+# A chunked answer for /chunks and one of known length for every other target. The
+# answer to /same has no content, but it states the length that a 200 would have.
+fixedHead settings: Settings, request: ref server.Request, summary: Text, length: Int -> Result<response.ResponseHead, http.Error> {
+    request.head -> methodText => method
+    request.head -> targetText => target
+    target == "/early" -> if {
+        settings.responses -> response(method, request.head.version, 103, "Early Hints", 0, response.ConnectionMode.Persistent)? => writer
+        writer -> finish -> return
+    }
+    target == "/get" -> if { "GET" } else {
+        target == "/head" -> if { "HEAD" } else { method }
+    } => answered
+    target == "/close" or target == "/now" -> if { response.ConnectionMode.Close } else { response.ConnectionMode.Persistent } => mode
+    target == "/same" -> if { 304 } else { 200 } => status
+    target == "/same" -> if { "Not Modified" } else { "OK" } => reason
+    settings.responses -> response(answered, request.head.version, status, reason, UIntSize(length), mode)? => writer!
+    writer! -> field("X-Method", method)?
+    writer! -> field("X-Target", target)?
+    writer! -> field("X-Body", summary)?
+    writer! -> finish
+}
+
+chunkedHead settings: Settings, request: ref server.Request, summary: Text -> Result<response.ChunkedHead, http.Error> {
+    request.head -> methodText => method
+    request.head -> targetText => target
+    settings.responses -> chunkedResponse(method, request.head.version, 200, "OK", response.ConnectionMode.Persistent)? => writer!
+    writer! -> field("X-Method", method)?
+    writer! -> field("X-Target", target)?
+    writer! -> field("X-Body", summary)?
+    writer! -> finish
+}
+
+httpFailure error: http.Error -> server.Error => server.Error.Http(error)
+
+answer request: move server.Request, settings: Settings -> Result<server.ResponseOutcome, server.Error> uses Network {
+    [UInt8; ~] => content!
+    (request.head -> targetText) == "/now" -> if { request -> reply(settings, content!) -> return }
+    request -> readBody(settings, content!)? => complete
+    complete -> reply(settings, content!)
+}
+
+# The length and the digest of the content.
+summarize content: ref [UInt8; ~] -> [UInt8; ~] {
+    content -> digest => check
+    [UInt8; ~] => summary!
+    appendDecimal(summary!, content -> len)
+    summary! -> push(' ')
+    appendDecimal(summary!, check)
+    summary!
+}
+
+reply complete: move server.Request, settings: Settings, content: ref [UInt8; ~] -> Result<server.ResponseOutcome, server.Error> uses Network {
+    content -> summarize => summary
+    summary -> file.borrowBytes => source
+    source -> slice(0, source -> len) => text
+    (complete.head -> targetText) == "/chunks" -> if {
+        chunkedHead(settings, complete, text) -> when {
+            Ok(value) { value }
+            Err(error) { Result<server.ResponseOutcome, server.Error>.Err(httpFailure(error)) -> return }
+        } => head
+        complete -> beginChunked(head, 1_024, 16)? => sender
+        sender -> write(summary)? => next
+        next -> write(summary)? => last
+        last -> finish -> return
+    }
+    fixedHead(settings, complete, text, summary -> len) -> when {
+        Ok(value) { value }
+        Err(error) { Result<server.ResponseOutcome, server.Error>.Err(httpFailure(error)) -> return }
+    } => head
+    complete -> respond(head, summary)
+}
+
+# Whether the drain completed the answer to one request.
+drained connection: move server.Connection, settings: Settings, drain: server.Drain -> Result<Bool, server.Error> uses Network, Clock {
+    [UInt8; ~] => content!
+    connection -> readRequest? => request
+    request -> readBody(settings, content!)? => complete
+    content! -> summarize => summary
+    summary -> file.borrowBytes => source
+    source -> slice(0, source -> len) => text
+    (complete.head -> targetText) == "/chunks" -> if {
+        chunkedHead(settings, complete, text) -> when {
+            Ok(value) { value }
+            Err(error) { Result<Bool, server.Error>.Err(httpFailure(error)) -> return }
+        } => head
+        complete -> beginChunked(head, 1_024, 16)? => sender
+        sender -> write(summary)? => last
+        drain -> finishChunked(last, summary) -> when {
+            Ok(_) { Result<Bool, server.Error>.Ok(true) -> return }
+            Err(_) { Result<Bool, server.Error>.Ok(false) -> return }
+        }
+    }
+    fixedHead(settings, complete, text, summary -> len) -> when {
+        Ok(value) { value }
+        Err(error) { Result<Bool, server.Error>.Err(httpFailure(error)) -> return }
+    } => head
+    complete -> beginResponse(head)? => sender
+    drain -> finish(sender, summary) -> when {
+        Ok(_) { Result<Bool, server.Error>.Ok(true) }
+        Err(_) { Result<Bool, server.Error>.Ok(false) }
+    }
+}
+
+# Takes a last connection, closes the listener and answers one request.
+drainOne service: move server.Server, settings: Settings, millis: Int -> Result<Unit, server.Error> uses Network, Console, Clock {
+    service -> accept? => connection
+    settings -> note("accepted")
+    time.milliseconds(Long(millis)) -> when {
+        Ok(value) { value }
+        Err(_) { Result<Unit, server.Error>.Err(server.Error.PeerClosed) -> return }
+    } => delay
+    time.monotonicClock() -> deadlineAfter(delay) -> when {
+        Ok(value) { value }
+        Err(_) { Result<Unit, server.Error>.Err(server.Error.PeerClosed) -> return }
+    } => deadline
+    service -> shutdown(deadline) => drain
+    drained(connection, settings, drain) -> when {
+        Ok(complete) => settings -> note(complete -> if { "drained" } else { "drain failed" })
+        Err(error) { settings -> report("drain-error", error) }
+    }
+    time.monotonicClock() -> now => now
+    deadline -> isDue(now) -> when {
+        Ok(due) => due -> if { settings -> note("late") }
+        Err(_) { settings -> note("no clock") }
+    }
+    Result<Unit, server.Error>.Ok
+}
+
+# Answers requests until the connection ends.
+serve connection: move server.Connection, settings: Settings -> Unit uses Network, Console {
+    [server.Connection; ~] => open!
+    open! -> push(connection)
+    (open! -> len) > 0 -> while {
+        open! -> take(0) => current
+        current -> readRequest -> when {
+            Ok(value) { value }
+            Err(error) {
+                settings -> report("read-error", error)
+                return
+            }
+        } => request
+        answer(request, settings) -> when {
+            Ok(value) { value }
+            Err(error) {
+                settings -> report("answer-error", error)
+                return
+            }
+        } => outcome
+        outcome -> when {
+            Closed { settings -> note("closed") }
+            Reusable(next) {
+                settings -> note("kept")
+                open! -> push(next)
+            }
+        }
+    }
+}
+
+prepare value: Case -> Result<Settings, http.Error> {
+    response.ResponseLimits {
+        maxHeadBytes: 4_096
+        maxFieldCount: 8
+        maxFieldNameBytes: 64
+        maxFieldValueBytes: 1_024
+    } -> policy? => responses
+    body.BodyLimits {
+        maxEncodedBytes: value.maxBodyBytes * 4
+        maxDecodedBytes: value.maxBodyBytes
+        maxChunkLineBytes: value.maxLineBytes
+        maxTrailerBytes: 64
+        maxTrailerFields: 2
+    } -> policy? => bodies
+    Result<Settings, http.Error>.Ok(Settings {
+        responses: responses
+        bodies: bodies
+        receiveBytes: value.receiveBytes
+        verbose: value.verbose == 1
+    })
+}
+
+listen value: Case -> Result<server.Server, server.Error> uses Network {
+    http.limits(value.maxHeadBytes, 128, 16, 32, 128) -> when {
+        Ok(limits) { limits }
+        Err(error) { Result<server.Server, server.Error>.Err(httpFailure(error)) -> return }
+    } => limits
+    server.ServerOptions {
+        listener: socket.ListenOptions {
+            endpoint: net.loopback(0) -> unified
+            backlog: 16
+            reuseAddress: false
+        }
+        requestLimits: limits
+    } -> listen
+}
+
+run value: Case, settings: Settings -> Result<Unit, server.Error> uses Network, Console, Clock {
+    listen(value)? => service
+    service -> localEndpoint? => endpoint
+    say("port=$(endpoint -> port)")
+    0 => served!
+    served! < value.connections -> while {
+        served! + 1 => served!
+        service -> accept -> when {
+            Ok(connection) {
+                settings -> note("accepted")
+                serve(connection, settings)
+            }
+            Err(error) { settings -> report("accept-error", error) }
+        }
+    }
+    value.drainMillis > 0 -> if { drainOne(service, settings, value.drainMillis) -> return }
+    service -> close
+    Result<Unit, server.Error>.Ok
+}
+
+main {
+    load("case.bin", 28) => bytes
+    Case {
+        maxHeadBytes: integerAt(bytes, 0)
+        receiveBytes: integerAt(bytes, 4)
+        maxBodyBytes: integerAt(bytes, 8)
+        maxLineBytes: integerAt(bytes, 12)
+        connections: integerAt(bytes, 16)
+        verbose: integerAt(bytes, 20)
+        drainMillis: integerAt(bytes, 24)
+    } => value
+    prepare(value) -> when {
+        Ok(settings) => run(value, settings) -> when {
+            Ok(_) { say("done") }
+            Err(error) { settings -> report("run-error", error) }
+        }
+        Err(error) { say("setup-error") }
+    }
+}

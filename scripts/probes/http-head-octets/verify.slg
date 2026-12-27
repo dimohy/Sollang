@@ -1,4 +1,5 @@
 import std.net.http as http
+import std.net.http.error as errors
 
 # Puts every byte value at every position of small heads and reads everything a
 # caller can read from an accepted head. Refused heads are only counted.
@@ -37,6 +38,13 @@ struct Totals {
 }
 
 impl Totals {
+    persistence: mut self, outcome: Result<Bool, http.Error> -> Unit {
+        outcome -> when {
+            Ok(open) { digest(self.checksum, open -> if { 3 } else { 4 }) => self.checksum }
+            Err(error) { digest(self.checksum, 5) => self.checksum }
+        }
+    }
+
     text: mut self, outcome: Result<Text, http.Error> -> Unit {
         outcome -> when {
             Ok(text) { digestText(self.checksum, text) => self.checksum }
@@ -60,6 +68,7 @@ impl Totals {
                     digestBytes(self.checksum, head -> fieldValueBytes(index!)) => self.checksum
                     index! + 1 => index!
                 }
+                self -> persistence(head -> allowsPersistence)
                 digest(self.checksum, Int(head.bodyStart) - start) => self.checksum
             }
             Err(error) { self.refused + 1 => self.refused }
@@ -84,10 +93,7 @@ impl Totals {
                     }
                     index! + 1 => index!
                 }
-                head -> allowsPersistence -> when {
-                    Ok(open) { digest(self.checksum, open -> if { 3 } else { 4 }) => self.checksum }
-                    Err(error) { digest(self.checksum, 5) => self.checksum }
-                }
+                self -> persistence(head -> allowsPersistence)
             }
             Err(error) { self.refused + 1 => self.refused }
         }
@@ -140,13 +146,42 @@ responses parser: http.Parser, text: Text -> Totals {
     totals!
 }
 
+# The position of the folded line that the parser refuses, or -1.
+foldedLineAt parser: http.Parser, bytes: ref [UInt8; ~] -> Int {
+    parser -> parseResponseBytes(bytes) -> when {
+        Ok(head) { -1 }
+        Err(error) => error.kind -> when {
+            ObsoleteLineFolding { Int(error.offset) }
+            else { -1 }
+        }
+    }
+}
+
+# Reads every head as a client does, which replaces line folding and parses again.
+foldedResponses parser: http.Parser, text: Text -> Totals {
+    Totals { accepted: 0, refused: 0, undecoded: 0, checksum: 1 } => totals!
+    0 => position!
+    position! < Int(text -> len) -> while {
+        0 => value!
+        value! < 256 -> while {
+            replaced(text, position!, value!, 0) => bytes!
+            foldedLineAt(parser, bytes!) => offset
+            offset >= 0 -> if { bytes! -> http.unfoldLines(offset) => changed }
+            totals! -> response(parser, bytes!)
+            value! + 1 => value!
+        }
+        position! + 1 => position!
+    }
+    totals!
+}
+
 show label: Text, totals: Totals -> Unit uses Console {
     "$label accepted=$(totals.accepted) refused=$(totals.refused) opaque=$(totals.undecoded) checksum=$(totals.checksum)" -> println
 }
 
 unfolded text: Text, offset: Int -> Unit uses Console {
     replaced(text, -1, 0, 0) => bytes!
-    http.unfoldLines(bytes!, offset) => changed
+    bytes! -> http.unfoldLines(offset) => changed
     changed -> if { "unfolded " } else { "kept " } -> print
     headParser() -> when {
         Ok(parser) {
@@ -171,10 +206,16 @@ run: -> Result<Unit, http.Error> uses Console {
     show("request in a range", requests(parser, plain, 3))
     show("request after an empty line", requests(parser, "\r\nGET / HTTP/1.0\r\n\r\ntail", 0))
     show("request before other octets", requests(parser, "GET / HTTP/1.1\r\nA: é€😀\r\n\r\n", 1))
+    show("request that ends", requests(parser, "GET / HTTP/1.1\r\nConnection: a, close\r\n\r\n", 0))
+    show("request with a coding", requests(parser, "GET / HTTP/1.0\r\nConnection: keep-alive\r\nTransfer-Encoding: b\r\n\r\n", 0))
     show("response", responses(parser, "HTTP/1.0 200 OK\r\nConnection: a, close\r\n\r\n"))
+    show("response with a coding", responses(parser, "HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nTransfer-Encoding: b\r\n\r\n"))
     show("response with text", responses(parser, "HTTP/1.1 404 é\r\nX: €\r\nY: 😀\r\n\r\n"))
     unfolded("HTTP/1.1 200 OK\r\nX: a\r\n b\r\n\tc\r\nY: d\r\n \r\n\r\n folded body\r\n x", 23)
     unfolded("HTTP/1.1 200 OK\r\n X: a\r\n\r\n", 17)
+    show("folded response", foldedResponses(parser, "HTTP/1.1 200 OK\r\nX: a\r\n b\r\nConnection: c\r\n\t, close\r\n\r\n d\r\n e"))
+    unfolded("HTTP/1.1 200 OK\r\nX: a\r\n b\r\nY: cd\n e\r\n\r\n", 23)
+    unfolded("HTTP/1.1 200 OK", 99)
     Result<Unit, http.Error>.Ok
 }
 

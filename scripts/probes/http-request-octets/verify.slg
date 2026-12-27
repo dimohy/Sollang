@@ -1,0 +1,162 @@
+import std.net.http as http
+import std.net.http.request as request
+import sys.file
+
+# Puts every ASCII octet at every position of the texts that a caller gives the
+# request writer, and builds texts in the form of IPv6 addresses. model.py prints
+# the expected lines from its own rules.
+
+enum Place {
+    Method
+    Target
+    Authority
+    Name
+    Value
+}
+
+struct Totals {
+    accepted: Int
+    refused: Int
+    checksum: Int
+}
+
+digest value: Int, item: Int -> Int => (value * 31 + item) % 1_000_003
+
+build policy: request.RequestPolicy, place: Place, text: Text -> Result<request.RequestHead, http.Error> {
+    place -> when {
+        Method { text }
+        else { "GET" }
+    } => method
+    place -> when {
+        Target { text }
+        else { "/" }
+    } => target
+    place -> when {
+        Authority { text }
+        else { "a.test" }
+    } => authority
+    policy -> request(method, request.RequestTarget.Origin(target), http.Version.Http11, authority, 0, request.ConnectionMode.Persistent)? => writer!
+    place -> when {
+        Name { writer! -> field(text, "v")? }
+        Value { writer! -> field("X", text)? }
+        else {}
+    }
+    writer! -> finish
+}
+
+impl Totals {
+    add: mut self, policy: request.RequestPolicy, place: Place, bytes: ref [UInt8; ~] -> Unit {
+        bytes -> file.borrowBytes => source
+        source -> slice(0, source -> len) => text
+        build(policy, place, text) -> when {
+            Ok(head) {
+                self.accepted + 1 => self.accepted
+                head -> responseSemantics -> when {
+                    Head { 1 }
+                    else { 2 }
+                } => semantics
+                digest(self.checksum, semantics) => self.checksum
+                0 => index!
+                index! < (head.bytes -> len) -> while {
+                    digest(self.checksum, Int(head.bytes[index!])) => self.checksum
+                    index! + 1 => index!
+                }
+            }
+            Err(_) {
+                self.refused + 1 => self.refused
+                digest(self.checksum, 0) => self.checksum
+            }
+        }
+    }
+
+    show: self, label: Text -> Unit uses Console {
+        "$label accepted=$(self.accepted) refused=$(self.refused) checksum=$(self.checksum)" -> println
+    }
+}
+
+append output: mut [UInt8; ~], text: Text -> Unit {
+    UIntSize(0) => index!
+    index! < (text -> len) -> while {
+        output -> push(text -> byte(index!))
+        index! + 1 => index!
+    }
+}
+
+changed policy: request.RequestPolicy, label: Text, place: Place, text: Text -> Unit uses Console {
+    [UInt8; ~] => bytes!
+    append(bytes!, text)
+    Totals { accepted: 0, refused: 0, checksum: 1 } => totals!
+    0 => position!
+    position! < (bytes! -> len) -> while {
+        bytes![position!] => original
+        0 => value!
+        value! < 128 -> while {
+            UInt8(value!) => bytes![position!]
+            totals! -> add(policy, place, bytes!)
+            value! + 1 => value!
+        }
+        original => bytes![position!]
+        position! + 1 => position!
+    }
+    totals! -> show(label)
+}
+
+# The generator of pseudo-random numbers that model.py uses too.
+struct Generator {
+    state: UInt64
+}
+
+impl Generator {
+    draw: mut self, limit: UInt64 -> Int {
+        (self.state * 1_103_515_245 + 12_345) % 2_147_483_648 => self.state
+        Int(self.state / 65_536 % limit)
+    }
+}
+
+addresses policy: request.RequestPolicy, count: Int -> Unit uses Console {
+    ["0", "1", "ab", "FFFF", "a1", "2001", "db8", "f", "0000", "7", "9.8.7.6", "12345", "1.2.3.256", "01.2.3.4", "g", ""] => groups
+    Generator { state: 1 } => random!
+    Totals { accepted: 0, refused: 0, checksum: 1 } => totals!
+    0 => number!
+    number! < count -> while {
+        [UInt8; ~] => bytes!
+        append(bytes!, "[")
+        random! -> draw(4) => first
+        first == 0 -> if { append(bytes!, "::") }
+        random! -> draw(9) => more
+        0 => group!
+        group! <= more -> while {
+            group! > 0 -> if {
+                random! -> draw(8) => between
+                append(bytes!, between == 0 -> if { "::" } else { ":" })
+            }
+            random! -> draw(16) => chosen
+            append(bytes!, groups[chosen])
+            group! + 1 => group!
+        }
+        random! -> draw(4) => last
+        append(bytes!, last == 0 -> if { "::]" } else { "]" })
+        totals! -> add(policy, Place.Authority, bytes!)
+        number! + 1 => number!
+    }
+    totals! -> show("random addresses")
+}
+
+main {
+    request.RequestLimits { maxHeadBytes: 512, maxFieldCount: 4, maxFieldNameBytes: 64, maxFieldValueBytes: 256 } -> policy -> when {
+        Ok(policy) {
+            changed(policy, "HEAD", Place.Method, "HEAD")
+            changed(policy, "POST", Place.Method, "POST")
+            changed(policy, "target", Place.Target, "/a?b=c")
+            changed(policy, "field name", Place.Name, "X-Ab")
+            changed(policy, "field value", Place.Value, "a b")
+            changed(policy, "registered name", Place.Authority, "a-b.test:443")
+            changed(policy, "encoded name", Place.Authority, "a%4fb")
+            changed(policy, "address", Place.Authority, "[2001:db8::1]:80")
+            changed(policy, "mapped address", Place.Authority, "[::ffff:1.25.0.9]")
+            changed(policy, "full address", Place.Authority, "[1:2:3:4:5:6:7:8]")
+            addresses(policy, 50_000)
+        }
+        Err(_) { "no policy" -> println }
+    }
+}

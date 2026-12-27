@@ -48,6 +48,7 @@ public struct RequestWriter {
     public bodyLength: UIntSize
     public connection: ConnectionMode
     public semantics: ResponseSemantics
+    authorityStart: UIntSize
 }
 
 public struct RequestHead {
@@ -117,7 +118,35 @@ isSchemeByte byte: UInt8 -> Bool {
         or byte == '.'
 }
 
-isTargetByte byte: UInt8 -> Bool => byte > ' ' and byte != 127
+isTargetByte byte: UInt8 -> Bool => byte > ' ' and byte < 127
+
+isHexByte byte: UInt8 -> Bool {
+    (byte >= '0' and byte <= '9')
+        or (byte >= 'A' and byte <= 'F')
+        or (byte >= 'a' and byte <= 'f')
+}
+
+# An unreserved character or a sub-delimiter of RFC 3986. A registered name
+# holds these and percent-encoded octets.
+isNameByte byte: UInt8 -> Bool {
+    (byte -> isAlphaByte)
+        or (byte >= '0' and byte <= '9')
+        or byte == '-'
+        or byte == '.'
+        or byte == '_'
+        or byte == '~'
+        or byte == '!'
+        or byte == '$'
+        or byte == '&'
+        or byte == '\''
+        or byte == '('
+        or byte == ')'
+        or byte == '*'
+        or byte == '+'
+        or byte == ','
+        or byte == ';'
+        or byte == '='
+}
 
 asciiEqualIgnoreCase value: Text, expected: Text -> Bool {
     (value -> len) == (expected -> len) -> unless { false -> return }
@@ -133,13 +162,10 @@ asciiEqualIgnoreCase value: Text, expected: Text -> Bool {
     true
 }
 
+# Method names are case-sensitive (RFC 9110 section 9.1).
 classifyResponseSemantics method: Text -> ResponseSemantics {
-    method -> asciiEqualIgnoreCase("HEAD") -> if {
-        model.ResponseSemantics.Head -> return
-    }
-    method -> asciiEqualIgnoreCase("CONNECT") -> if {
-        model.ResponseSemantics.Connect -> return
-    }
+    method == "HEAD" -> if { model.ResponseSemantics.Head -> return }
+    method == "CONNECT" -> if { model.ResponseSemantics.Connect -> return }
     model.ResponseSemantics.Standard
 }
 
@@ -157,12 +183,16 @@ asciiEqualIgnoreCaseRange value: Text, start: UIntSize, length: UIntSize, expect
     true
 }
 
+# Fields that the writer owns. TE and Upgrade are valid only together with a
+# connection option of the same name, and the writer owns the Connection field.
 isReservedField name: Text -> Bool {
     (name -> asciiEqualIgnoreCase("Host"))
         or (name -> asciiEqualIgnoreCase("Content-Length"))
         or (name -> asciiEqualIgnoreCase("Transfer-Encoding"))
         or (name -> asciiEqualIgnoreCase("Connection"))
         or (name -> asciiEqualIgnoreCase("Trailer"))
+        or (name -> asciiEqualIgnoreCase("TE"))
+        or (name -> asciiEqualIgnoreCase("Upgrade"))
 }
 
 appendText output: mut [UInt8; ~], value: Text -> Unit {
@@ -267,70 +297,170 @@ isValidPortRange authority: Text, start: UIntSize -> Bool {
     true
 }
 
-validateAuthority authority: Text -> Result<Unit, http.Error> {
-    (authority -> len) > 0 -> unless {
-        fieldError(errors.Kind.InvalidAuthority, 0) -> return
-    }
-    UIntSize(0) => index!
-    index! < (authority -> len) -> while {
-        authority -> byte(index!) => byte
-        (byte >= '!' and byte <= '~')
-            and byte != '@'
-            and byte != '#'
-            and byte != '/'
-            and byte != '?'
-            -> unless {
-                fieldError(errors.Kind.InvalidAuthority, index!) -> return
-            }
+# Whether the text in [start, end) is an IPv4address of RFC 3986.
+isIpv4Range text: Text, start: UIntSize, end: UIntSize -> Bool {
+    1 => part!
+    0 => digits!
+    0 => value!
+    start => index!
+    index! < end -> while {
+        text -> byte(index!) => byte
+        byte == '.' -> if {
+            digits! > 0 and part! < 4 -> unless { false -> return }
+            part! + 1 => part!
+            0 => digits!
+            0 => value!
+        } else {
+            # No part has a leading zero or a value above 255.
+            byte >= '0' and byte <= '9' and (digits! == 0 or value! > 0)
+                -> unless { false -> return }
+            value! * 10 + Int(byte - '0') => value!
+            value! <= 255 -> unless { false -> return }
+            digits! + 1 => digits!
+        }
         index! + 1 => index!
     }
-    (authority -> byte(0)) == '[' -> if {
-        UIntSize(1) => close!
-        close! < (authority -> len) and (authority -> byte(close!)) != ']'
-            -> while {
-                close! + 1 => close!
-            }
-        close! > 1 and close! < (authority -> len) -> unless {
-            fieldError(errors.Kind.InvalidAuthority, close!) -> return
+    part! == 4 and digits! > 0
+}
+
+# Whether the text in [start, end) is an IPv6address of RFC 3986: eight groups of
+# hexadecimal digits, or at most seven around one `::`. An IPv4 address may
+# stand for the last two groups.
+isIpv6Range text: Text, start: UIntSize, end: UIntSize -> Bool {
+    start => index!
+    0 => groups!
+    false => compressed!
+    start + 1 < end and (text -> byte(start)) == ':' and (text -> byte(start + 1)) == ':'
+        -> if {
+            true => compressed!
+            start + 2 => index!
         }
-        close! + 1 < (authority -> len) -> if {
-            (authority -> byte(close! + 1)) == ':' -> unless {
-                fieldError(errors.Kind.InvalidAuthority, close! + 1) -> return
+    index! < end -> while {
+        index! => groupStart
+        index! < end and ((text -> byte(index!)) -> isHexByte)
+            -> while { index! + 1 => index! }
+        index! < end and (text -> byte(index!)) == '.'
+            -> if {
+                text -> isIpv4Range(groupStart, end) -> unless { false -> return }
+                groups! + 2 => groups!
+                end => index!
+            } else {
+                index! > groupStart and index! - groupStart <= 4
+                    -> unless { false -> return }
+                groups! + 1 => groups!
+                index! < end -> if {
+                    (text -> byte(index!)) == ':' and index! + 1 < end
+                        -> unless { false -> return }
+                    index! + 1 => index!
+                    (text -> byte(index!)) == ':' -> if {
+                        compressed! -> if { false -> return }
+                        true => compressed!
+                        index! + 1 => index!
+                    }
+                }
             }
-            authority -> isValidPortRange(close! + 2) -> unless {
-                fieldError(errors.Kind.InvalidAuthority, close! + 1) -> return
+    }
+    compressed! -> if { groups! <= 7 } else { groups! == 8 }
+}
+
+# The position after the host that begins `authority`: a registered name or IPv4
+# address, or an IPv6 address without a zone in square brackets. The host may be
+# empty, as in RFC 3986.
+hostEnd authority: Text -> Result<UIntSize, http.Error> {
+    authority -> len => length
+    UIntSize(0) => index!
+    length > 0 and (authority -> byte(0)) == '['
+        -> if {
+            index! < length and (authority -> byte(index!)) != ']'
+                -> while { index! + 1 => index! }
+            index! < length -> unless {
+                Result<UIntSize, http.Error>.Err(requestError(errors.Kind.InvalidAuthority, index!)) -> return
+            }
+            authority -> isIpv6Range(1, index!) -> unless {
+                Result<UIntSize, http.Error>.Err(requestError(errors.Kind.InvalidAuthority, 1)) -> return
+            }
+            Result<UIntSize, http.Error>.Ok(index! + 1) -> return
+        }
+    index! < length and (authority -> byte(index!)) != ':'
+        -> while {
+            authority -> byte(index!) => byte
+            byte == '%' -> if {
+                index! + 2 < length
+                    and ((authority -> byte(index! + 1)) -> isHexByte)
+                    and ((authority -> byte(index! + 2)) -> isHexByte)
+                    -> unless {
+                        Result<UIntSize, http.Error>.Err(requestError(errors.Kind.InvalidAuthority, index!)) -> return
+                    }
+                index! + 3 => index!
+            } else {
+                byte -> isNameByte -> unless {
+                    Result<UIntSize, http.Error>.Err(requestError(errors.Kind.InvalidAuthority, index!)) -> return
+                }
+                index! + 1 => index!
             }
         }
-    } else {
-        false => foundColon!
-        UIntSize(0) => scan!
-        scan! < (authority -> len) -> while {
-            (authority -> byte(scan!)) == ':' -> if {
-                foundColon! -> if {
-                    fieldError(errors.Kind.InvalidAuthority, scan!) -> return
-                }
-                true => foundColon!
+    Result<UIntSize, http.Error>.Ok(index!)
+}
+
+# Checks the authority of a request that a client sends: a host with an optional
+# port. User information, an empty host and an empty port are refused.
+validateAuthority authority: Text -> Result<Unit, http.Error> {
+    authority -> hostEnd? => end
+    end > 0 -> unless {
+        fieldError(errors.Kind.InvalidAuthority, 0) -> return
+    }
+    end < (authority -> len) -> if {
+        (authority -> byte(end)) == ':' and (authority -> isValidPortRange(end + 1))
+            -> unless {
+                fieldError(errors.Kind.InvalidAuthority, end) -> return
             }
-            (authority -> byte(scan!)) == '[' or (authority -> byte(scan!)) == ']'
-                -> if {
-                    fieldError(errors.Kind.InvalidAuthority, scan!) -> return
-                }
-            scan! + 1 => scan!
-        }
-        foundColon! -> if {
-            UIntSize(0) => colon!
-            UIntSize(0) => colonSearch!
-            colonSearch! < (authority -> len) -> while {
-                (authority -> byte(colonSearch!)) == ':' -> if { colonSearch! => colon! }
-                colonSearch! + 1 => colonSearch!
-            }
-            colon! > 0 and (authority -> isValidPortRange(colon! + 1))
-                -> unless {
-                    fieldError(errors.Kind.InvalidAuthority, colon!) -> return
-                }
+    }
+    Result<Unit, http.Error>.Ok
+}
+
+# Checks the value of a received Host field. The host and the port may be empty.
+validateHostValue value: Text -> Result<Unit, http.Error> {
+    value -> hostEnd? => end
+    end < (value -> len) -> if {
+        end + 1 == (value -> len) or (value -> isValidPortRange(end + 1)) => validPort
+        validPort and (value -> byte(end)) == ':' -> unless {
+            fieldError(errors.Kind.InvalidAuthority, end) -> return
         }
     }
     Result<Unit, http.Error>.Ok
+}
+
+impl http.RequestHead {
+    # Checks the Host fields of a received request. RFC 9112 section 3.2 makes a
+    # server answer 400 when an HTTP/1.1 request has none, and when any request has
+    # more than one or one with an invalid value.
+    public validateHost: self -> Result<Unit, http.Error> {
+        false => found!
+        0 => index!
+        index! < (self -> fieldCount) -> while {
+            self -> fieldNameIs(index!, "Host") -> if {
+                self.fields[index!] => field
+                found! -> if {
+                    fieldError(errors.Kind.InvalidAuthority, field.name.start) -> return
+                }
+                true => found!
+                self -> fieldValue(index!)? => value
+                value -> validateHostValue -> when {
+                    Err(error) { fieldError(error.kind, field.value.start + error.offset) -> return }
+                    Ok(_) {}
+                }
+            }
+            index! + 1 => index!
+        }
+        self.version -> when {
+            Http10 { true }
+            Http11 { false }
+        } => optional
+        found! or optional -> unless {
+            fieldError(errors.Kind.InvalidAuthority, self.bodyStart) -> return
+        }
+        Result<Unit, http.Error>.Ok
+    }
 }
 
 hasExplicitPort authority: Text -> Bool {
@@ -365,7 +495,7 @@ hasExplicitPort authority: Text -> Bool {
 validateTarget method: Text, target: RequestTarget, authority: Text -> Result<Unit, http.Error> {
     target -> when {
         Origin(value) {
-            method -> asciiEqualIgnoreCase("CONNECT") -> if {
+            method == "CONNECT" -> if {
                 fieldError(errors.Kind.InvalidTargetMethod, 0) -> return
             }
             (value -> len) > 0 and (value -> byte(0)) == '/'
@@ -382,7 +512,7 @@ validateTarget method: Text, target: RequestTarget, authority: Text -> Result<Un
         }
     }
     Absolute(value) {
-        method -> asciiEqualIgnoreCase("CONNECT") -> if {
+        method == "CONNECT" -> if {
             fieldError(errors.Kind.InvalidTargetMethod, 0) -> return
         }
         (value -> len) > 0 and (value -> byte(0) -> isAlphaByte)
@@ -425,7 +555,7 @@ validateTarget method: Text, target: RequestTarget, authority: Text -> Result<Un
     }
 }
 Authority(value) {
-    method -> asciiEqualIgnoreCase("CONNECT") -> unless {
+    method == "CONNECT" -> unless {
         fieldError(errors.Kind.InvalidTargetMethod, 0) -> return
     }
     value -> asciiEqualIgnoreCase(authority) -> unless {
@@ -436,7 +566,7 @@ Authority(value) {
     }
 }
 Asterisk {
-    method -> asciiEqualIgnoreCase("OPTIONS") -> unless {
+    method == "OPTIONS" -> unless {
         fieldError(errors.Kind.InvalidTargetMethod, 0) -> return
     }
 }
@@ -464,9 +594,16 @@ impl RequestPolicy {
                 writerError(errors.Kind.FieldValueLimitExceeded, authority -> len) -> return
             }
         validateTarget(method, target, authority)?
+        # RFC 9110 sections 9.3.6 and 9.3.8: these requests have no content.
+        bodyLength > 0 and (method == "TRACE" or method == "CONNECT")
+            -> if {
+                writerError(errors.Kind.InvalidContentLength, 0) -> return
+            }
 
         method -> classifyResponseSemantics => semantics
-        bodyLength > 0 => includeContentLength
+        # RFC 9110 section 8.6: a method that gives content a meaning states its
+        # length even when there is none.
+        bodyLength > 0 or method == "POST" or method == "PUT" or method == "PATCH" => includeContentLength
         connection -> when {
             Close { true }
             Persistent { false }
@@ -487,7 +624,8 @@ impl RequestPolicy {
                 writerError(errors.Kind.FieldCountLimitExceeded, 0) -> return
             }
 
-        Int(method -> len) + Int(target -> targetLength) + 12 => initialLength
+        Int(method -> len) + Int(target -> targetLength) + 12 => lineLength
+        lineLength + 8 + Int(authority -> len) => initialLength
         initialLength <= self.limits.maxHeadBytes -> unless {
             writerError(errors.Kind.RequestHeadLimitExceeded, UIntSize(initialLength)) -> return
         }
@@ -498,6 +636,8 @@ impl RequestPolicy {
         bytes! -> push(' ')
         appendVersion(bytes!, version)
         appendText(bytes!, "\r\n")
+        # RFC 9110 section 7.2 wants Host before every other field.
+        appendField(bytes!, "Host", authority)
         Result<RequestWriter, http.Error>.Ok(RequestWriter {
             limits: self.limits
             bytes: bytes!
@@ -510,6 +650,7 @@ impl RequestPolicy {
             bodyLength: bodyLength
             connection: connection
             semantics: semantics
+            authorityStart: UIntSize(lineLength + 6)
         })
     }
 }
@@ -535,6 +676,12 @@ impl RequestWriter {
         name -> isReservedField -> if {
             fieldError(errors.Kind.ReservedRequestField, 0) -> return
         }
+        # RFC 9110 section 10.1.1: only a request with content can expect a
+        # response before it.
+        self.bodyLength == 0 and (name -> asciiEqualIgnoreCase("Expect"))
+            -> if {
+                fieldError(errors.Kind.ReservedRequestField, 0) -> return
+            }
         UIntSize(0) => valueIndex!
         valueIndex! < (value -> len) -> while {
             value -> byte(valueIndex!) -> isFieldValueByte
@@ -563,11 +710,12 @@ impl RequestWriter {
         self.bodyLength => bodyLength
         self.connection => connection
         self.semantics => semantics
+        self.authorityStart => authorityStart
         self.includeContentLength => includeContentLength
         self.includeConnectionClose => includeConnectionClose
         self.includeConnectionKeepAlive => includeConnectionKeepAlive
         self.bytes => bytes!
-        10 + Int(authority -> len) => suffixLength!
+        2 => suffixLength!
         includeContentLength -> if {
             suffixLength! + 18 + decimalLength(bodyLength) => suffixLength!
         }
@@ -577,8 +725,6 @@ impl RequestWriter {
             -> unless {
                 headError(errors.Kind.RequestHeadLimitExceeded, UIntSize(bytes! -> len)) -> return
             }
-        UIntSize(bytes! -> len) + 6 => authorityStart
-        appendField(bytes!, "Host", authority)
         includeContentLength -> if { appendContentLength(bytes!, bodyLength) }
         includeConnectionClose -> if { appendField(bytes!, "Connection", "close") }
         includeConnectionKeepAlive -> if { appendField(bytes!, "Connection", "keep-alive") }
