@@ -1,0 +1,957 @@
+import std.crypto.sha256 as sha256
+import std.crypto.x509 as x509
+import std.io.async as asyncio
+import std.net as net
+import std.net.quic.client as quic
+import std.net.quic.core as core
+import std.net.quic.streams as streams
+import std.net.tls.client as tls
+import std.net.tls.hello as hello
+import std.time as time
+import sys.file
+import sys.process as process
+import sys.runtime as runtime
+
+# The client of README.md in this folder.
+
+struct Settings {
+    host: net.Ipv4Address
+    port: Int
+    # 1 for the address ::1 instead of `host`.
+    six: Int
+    # The port of the client, 0 for any.
+    local: Int
+    # The digits name the versions in the order of preference.
+    versions: Int
+    # The host that the certificate of the server has to name.
+    name: Text
+    # Seconds since 1970.
+    now: Int
+    protocol: Int
+    seconds: Int
+    # Milliseconds for `connect`.
+    budget: Int
+    cancel: Int
+    window: Int
+    streamWindow: Int
+    bidi: Int
+    uni: Int
+    idle: Int
+    handshake: Int
+    update: Int
+    # Milliseconds of other work after every event.
+    busy: Int
+}
+
+# A stream and what it still has to do.
+struct Job {
+    # Counts the streams of the script from 1, 0 for a stream of the server.
+    number: Int
+    id: UInt64
+    isOpen: Bool
+    isBidirectional: Bool
+    # Octets to send, of which `written` were taken, and those of the pattern after
+    # them: `patternAt` of `patternEnd`.
+    output: [UInt8; ~]
+    written: Int
+    patternAt: Int
+    patternEnd: Int
+    # The hash and the number of the received octets.
+    hasher: [sha256.Hasher; ~]
+    count: Int
+    hasRead: Bool
+    hasSent: Bool
+    # Whether what arrived is answered at the end.
+    isAnswer: Bool
+}
+
+struct State {
+    jobs: [Job; ~]
+    created: Int
+    isPaused: Bool
+    isDelivered: Bool
+    isEnded: Bool
+    busy: Int
+}
+
+# A line of the script: its first word, the numbers after it and the rest.
+struct Step {
+    name: Text
+    numbers: [Int; ~]
+    rest: Text
+}
+
+say text: Text -> Unit uses Console {
+    text -> println
+    # run.py reads the lines while the program runs.
+    runtime.flushStandardOutput()
+}
+
+# The decimal number in `text`, or -1.
+numberOf text: Text -> Int {
+    (text -> len) > 0 and (text -> len) < 18 -> unless { -1 -> return }
+    0 => value!
+    UIntSize(0) => index!
+    index! < (text -> len) -> while {
+        text -> byte(index!) => digit
+        digit >= '0' and digit <= '9' -> unless { -1 -> return }
+        value! * 10 + Int(digit - '0') => value!
+        index! + 1 => index!
+    }
+    value!
+}
+
+setting settings: mut Settings, name: Text, value: Int -> Bool {
+    name == "port" -> if {
+        value => settings.port
+        true -> return
+    }
+    name == "six" -> if {
+        value => settings.six
+        true -> return
+    }
+    name == "local" -> if {
+        value => settings.local
+        true -> return
+    }
+    name == "versions" -> if {
+        value => settings.versions
+        true -> return
+    }
+    name == "now" -> if {
+        value => settings.now
+        true -> return
+    }
+    name == "protocol" -> if {
+        value => settings.protocol
+        true -> return
+    }
+    name == "seconds" -> if {
+        value => settings.seconds
+        true -> return
+    }
+    name == "budget" -> if {
+        value => settings.budget
+        true -> return
+    }
+    name == "cancel" -> if {
+        value => settings.cancel
+        true -> return
+    }
+    name == "window" -> if {
+        value => settings.window
+        true -> return
+    }
+    name == "streamwindow" -> if {
+        value => settings.streamWindow
+        true -> return
+    }
+    name == "bidi" -> if {
+        value => settings.bidi
+        true -> return
+    }
+    name == "uni" -> if {
+        value => settings.uni
+        true -> return
+    }
+    name == "idle" -> if {
+        value => settings.idle
+        true -> return
+    }
+    name == "handshake" -> if {
+        value => settings.handshake
+        true -> return
+    }
+    name == "update" -> if {
+        value => settings.update
+        true -> return
+    }
+    name == "busy" -> if {
+        value => settings.busy
+        true -> return
+    }
+    false
+}
+
+# The place of the first `mark` in `text`, or its length.
+find text: Text, mark: UInt8 -> UIntSize {
+    UIntSize(0) => index!
+    index! < (text -> len) and (text -> byte(index!)) != mark
+        -> while { index! + 1 => index! }
+    index!
+}
+
+after text: Text, position: UIntSize -> Text {
+    position < (text -> len)
+        -> if { text -> slice(position + 1, (text -> len) - position - 1) } else { "" }
+}
+
+readSettings: -> Option<Settings> uses Process {
+    Settings {
+        host: net.Ipv4Address { a: 127, b: 0, c: 0, d: 1 }
+        port: -1
+        six: 0
+        local: 0
+        versions: 12
+        name: "peer.test"
+        now: 0
+        protocol: 0
+        seconds: 60
+        budget: 20_000
+        cancel: 0
+        window: 1_048_576
+        streamWindow: 262_144
+        bidi: 0
+        uni: 16
+        idle: 30_000
+        handshake: 10_000
+        update: 0
+        busy: 0
+    } => settings!
+    process.arguments() => arguments
+    UIntSize(1) => index!
+    index! < (arguments -> len) -> while {
+        arguments[index!] => argument
+        find(argument, '=') => split
+        argument -> slice(0, split) => name
+        after(argument, split) => value
+        when {
+            name == "host" {
+                net.parseIpv4(value) -> when {
+                    Ok(address) { address => settings!.host }
+                    Err(_) { Option<Settings>.None -> return }
+                }
+            }
+            name == "name" { value => settings!.name }
+            else {
+                numberOf(value) => number
+                number >= 0 and setting(settings!, name, number)
+                    -> unless { Option<Settings>.None -> return }
+            }
+        }
+        index! + 1 => index!
+    }
+    settings!.port >= 0 and settings!.port < 65_536
+        -> unless { Option<Settings>.None -> return }
+    Option<Settings>.Some(settings!)
+}
+
+# Returns at most `limit` leading octets, or nothing when the file is unreadable.
+load path: Text, limit: Int -> [UInt8; ~] uses File {
+    [UInt8; ~] => bytes!
+    0 => index!
+    index! < limit -> while {
+        bytes! -> push(0)
+        index! + 1 => index!
+    }
+    [UInt8; ~] => content!
+    path -> file.openRead -> when {
+        Ok(source) {
+            source -> readIntoAt(bytes!, 0) -> when {
+                Ok(count) { appendPart(content!, bytes!, 0, Int(count)) }
+                Err(_) {}
+            }
+        }
+        Err(_) {}
+    }
+    content!
+}
+
+appendPart output: mut [UInt8; ~], bytes: [UInt8], start: Int, end: Int -> Unit {
+    start => index!
+    index! < end -> while {
+        output -> push(bytes[index!])
+        index! + 1 => index!
+    }
+}
+
+appendText output: mut [UInt8; ~], text: Text -> Unit {
+    UIntSize(0) => index!
+    index! < (text -> len) -> while {
+        output -> push(text -> byte(index!))
+        index! + 1 => index!
+    }
+    output -> push(10)
+}
+
+octetAt index: Int -> UInt8 => UInt8((index * 7 + index / 251) % 256)
+
+appendDigit output: mut [UInt8; ~], digit: Int -> Unit {
+    digit < 10 -> if { output -> push(UInt8(48 + digit)) } else { output -> push(UInt8(87 + digit)) }
+}
+
+appendHex output: mut [UInt8; ~], bytes: [UInt8] -> Unit {
+    0 => index!
+    index! < (bytes -> len) -> while {
+        appendDigit(output, Int(bytes[index!]) / 16)
+        appendDigit(output, Int(bytes[index!]) % 16)
+        index! + 1 => index!
+    }
+}
+
+appendNumber output: mut [UInt8; ~], value: Int -> Unit {
+    value >= 10 -> if { appendNumber(output, value / 10) }
+    output -> push(UInt8(48 + value % 10))
+}
+
+printHex bytes: [UInt8] -> Unit uses Console {
+    0 => index!
+    index! < (bytes -> len) -> while {
+        "0123456789abcdef" => digits
+        digits -> slice(UIntSize(Int(bytes[index!]) / 16), 1) -> print
+        digits -> slice(UIntSize(Int(bytes[index!]) % 16), 1) -> print
+        index! + 1 => index!
+    }
+}
+
+control milliseconds: Int, cancel: Bool -> Result<quic.Control, Text> uses Clock {
+    time.milliseconds(Long(milliseconds)) -> when {
+        Ok(delay) { time.monotonicClock() -> deadlineAfter(delay) }
+        Err(error) { Result<time.Deadline, time.Error>.Err(error) }
+    } -> when {
+        Ok(value) { value }
+        Err(_) { Result<quic.Control, Text>.Err("clock") -> return }
+    } => deadline
+    Result<quic.Control, Text>.Ok(quic.Control {
+        deadline: deadline
+        cancellation: asyncio.Cancellation { requested: cancel }
+    })
+}
+
+verification settings: Settings -> Result<tls.Verifier, Text> uses File {
+    load("root.der", 8_192) -> x509.decode -> when {
+        Ok(value) { value }
+        Err(_) { Result<tls.Verifier, Text>.Err("root") -> return }
+    } => root
+    x509.trustStore() => trust!
+    trust! -> add(root)
+    Result<tls.Verifier, Text>.Ok(tls.Verifier {
+        trust: trust!
+        host: settings.name
+        unixSeconds: Long(settings.now)
+    })
+}
+
+versionsOf digits: Int -> [UInt32; ~] {
+    digits < 10 -> if { [UInt32; ~] } else { versionsOf(digits / 10) } => versions!
+    digits % 10 -> when {
+        == 1 { versions! -> push(1) }
+        == 2 { versions! -> push(1_798_521_807) }
+        # A version that does not exist.
+        else { versions! -> push(UInt32(digits % 10)) }
+    }
+    versions!
+}
+
+causeOf cause: core.Cause -> Text => cause -> when {
+    PeerApplication { "peer-application" }
+    PeerTransport { "peer-transport" }
+    LocalApplication { "local-application" }
+    LocalTransport { "local-transport" }
+    PeerReset { "peer-reset" }
+    IdleTimeout { "idle" }
+    HandshakeTimeout { "handshake" }
+}
+
+# Prints the numbers of an error and returns its name.
+describe error: quic.Error -> Text uses Console => error -> when {
+    InvalidOptions { "options" }
+    Random { "random" }
+    Socket(cause) {
+        say("socket $(cause.code)")
+        "socket"
+    }
+    Deadline(_) { "deadline" }
+    TimedOut { "timed-out" }
+    Cancelled { "cancelled" }
+    Closed(ending) {
+        causeOf(ending.cause) => cause
+        say("ended $cause $(ending.code)")
+        "ended"
+    }
+}
+
+connect settings: Settings -> Result<quic.Client, Text> uses Console, Network, File, Random, Clock {
+    verification(settings)? => verifier
+    hello.protocols() => protocols!
+    settings.protocol == 0
+        -> if { protocols! -> add([101, 99, 104, 111]) } else { protocols! -> add([111, 116, 104, 101]) } -> when {
+            Ok(_) {}
+            Err(_) { Result<quic.Client, Text>.Err("protocol") -> return }
+        }
+    settings.six == 1 -> if {
+        net.Ipv6Address { a: 0, b: 0, c: 0, d: 0, e: 0, f: 0, g: 0, h: 1 } => address
+        net.Endpoint.V6(net.Ipv6Endpoint { address: address, port: UInt16(settings.port), flowInfo: 0, scopeId: 0 })
+    } else { net.Endpoint.V4(net.Ipv4Endpoint { address: settings.host, port: UInt16(settings.port) }) } => peer
+    quic.options(peer, verifier, protocols!) => options!
+    settings.local > 0 -> if {
+        net.Ipv4Address { a: 0, b: 0, c: 0, d: 0 } => anyAddress
+        net.Endpoint.V4(net.Ipv4Endpoint { address: anyAddress, port: UInt16(settings.local) }) => options!.local
+    }
+    versionsOf(settings.versions) => versions
+    versions => options!.versions
+    streams.Limits {
+        connectionWindow: UInt64(settings.window)
+        streamWindow: UInt64(settings.streamWindow)
+        bidirectionalStreams: UInt64(settings.bidi)
+        unidirectionalStreams: UInt64(settings.uni)
+        streamSendBuffer: options!.limits.streamSendBuffer
+        connectionSendBuffer: options!.limits.connectionSendBuffer
+    } => limits
+    limits => options!.limits
+    time.milliseconds(Long(settings.idle)) -> when {
+        Ok(value) { value => options!.idleTimeout }
+        Err(_) {}
+    }
+    time.milliseconds(Long(settings.handshake)) -> when {
+        Ok(value) { value => options!.handshakeTimeout }
+        Err(_) {}
+    }
+    settings.update > 0 -> if { UInt64(settings.update) => options!.keyUpdateAfter }
+    control(settings.budget, settings.cancel == 1)? => budget
+    options! -> connect(budget) -> when {
+        Ok(value) { Result<quic.Client, Text>.Ok(value) }
+        Err(error) { Result<quic.Client, Text>.Err(describe(error)) }
+    }
+}
+
+createJob number: Int, isBidirectional: Bool -> Job {
+    [UInt8; ~] => output
+    [sha256.Hasher; ~] => hasher!
+    hasher! -> push(sha256.create())
+    Job {
+        number: number
+        id: 0
+        isOpen: false
+        isBidirectional: isBidirectional
+        output: output
+        written: 0
+        patternAt: 0
+        patternEnd: 0
+        hasher: hasher!
+        count: 0
+        hasRead: false
+        hasSent: false
+        isAnswer: false
+    }
+}
+
+impl Job {
+    isDone: self -> Bool => self.hasRead and self.hasSent
+
+    # Opens the stream if it is not open yet and the server allows it.
+    open: mut self, client: mut quic.Client -> Unit {
+        self.isOpen -> if { return }
+        client -> openStream(self.isBidirectional) -> when {
+            Some(id) {
+                id => self.id
+                true => self.isOpen
+            }
+            None {}
+        }
+    }
+
+    # Writes and reads as much as possible now.
+    advance: mut self, client: mut quic.Client, isPaused: Bool -> Unit uses Console {
+        self -> open(client)
+        self.isOpen -> unless { return }
+        self -> flush(client)
+        isPaused -> unless { self -> receive(client) }
+        self -> flush(client)
+    }
+
+    # Reads until nothing more is there now, as the library asks for.
+    receive: mut self, client: mut quic.Client -> Unit uses Console {
+        not self.hasRead -> while {
+            [UInt8; ~] => bytes!
+            client -> read(self.id, bytes!, 65_536) -> when {
+                Data(count) {
+                    self.hasher -> take(0) => hasher!
+                    hasher! -> update(bytes!)
+                    self.hasher -> push(hasher!)
+                    self.count + count => self.count
+                }
+                Waiting { return }
+                End {
+                    true => self.hasRead
+                    self -> end
+                }
+                Reset(code) {
+                    true => self.hasRead
+                    say("stream $(self.number) reset $code")
+                }
+                Unknown {
+                    true => self.hasRead
+                    say("stream $(self.number) unknown")
+                }
+            }
+        }
+    }
+
+    # The server has ended its side.
+    end: mut self -> Unit uses Console {
+        self.hasher -> take(0) => hasher
+        hasher -> finish => digest
+        self.isAnswer -> if {
+            appendNumber(self.output, self.count)
+            self.output -> push(' ')
+            appendHex(self.output, digest)
+            self.output -> push(10)
+            false => self.isAnswer
+        }
+        self.number > 0
+            -> if { "stream $(self.number) $(self.count) " -> print } else { "pushed $(self.count) " -> print }
+        printHex(digest)
+        say("")
+    }
+
+    # Writes what the stream takes.
+    flush: mut self, client: mut quic.Client -> Unit uses Console {
+        self.hasSent or self.isAnswer -> if { return }
+        true => isMoving!
+        isMoving! -> while {
+            self.written == (self.output -> len) and self.patternAt < self.patternEnd
+                -> if { self -> nextPattern }
+            (self.output -> len) - self.written => left
+            left > 0 -> if {
+                client -> write(self.id, self.output, self.written, left) -> when {
+                    Accepted(count) {
+                        self.written + count => self.written
+                        count == left => isMoving!
+                    }
+                    Stopped(code) {
+                        say("stream $(self.number) stopped $code")
+                        client -> reset(self.id, code)
+                        true => self.hasSent
+                        return
+                    }
+                    Closed {
+                        true => self.hasSent
+                        return
+                    }
+                }
+            } else { false => isMoving! }
+        }
+        self.written == (self.output -> len) and self.patternAt == self.patternEnd
+            -> unless { return }
+        true => self.hasSent
+        client -> finish(self.id)
+            -> unless { say("stream $(self.number) unfinished") }
+    }
+
+    # Puts the next octets of the pattern into `output`.
+    nextPattern: mut self -> Unit {
+        self.patternEnd - self.patternAt => left
+        left < 65_536 -> if { left } else { 65_536 } => count
+        [UInt8; ~] => output!
+        output! -> reserve(count)
+        0 => index!
+        index! < count -> while {
+            output! -> push(octetAt(self.patternAt + index!))
+            index! + 1 => index!
+        }
+        output! => self.output
+        0 => self.written
+        self.patternAt + count => self.patternAt
+    }
+}
+
+impl State {
+    # Goes on with the stream `id`, which is new when the server has opened it.
+    run: mut self, id: UInt64, client: mut quic.Client -> Unit uses Console {
+        0 => index!
+        index! < (self.jobs -> len) and not (self.jobs[index!].isOpen and self.jobs[index!].id == id)
+            -> while { index! + 1 => index! }
+        index! == (self.jobs -> len) -> if {
+            # The server opens streams with odd numbers; 3 and 7 are unidirectional.
+            id % 2 == 1 -> unless { return }
+            createJob(0, id % 4 == 1) => job!
+            id => job!.id
+            true => job!.isOpen
+            id % 4 == 1 => job!.isAnswer
+            id % 4 == 3 => job!.hasSent
+            self.jobs -> push(job!)
+        }
+        self -> runAt(index!, client)
+    }
+
+    runAt: mut self, index: Int, client: mut quic.Client -> Unit uses Console {
+        (self.jobs -> len) - 1 => last
+        index < last -> if { self.jobs -> exchange(index, last) }
+        self.jobs -> take(last) => job!
+        job! -> advance(client, self.isPaused)
+        job! -> isDone -> if { return }
+        self.jobs -> push(job!)
+        index < last -> if { self.jobs -> exchange(index, last) }
+    }
+
+    runAll: mut self, client: mut quic.Client -> Unit uses Console {
+        self.jobs -> len => index!
+        index! > 0 -> while {
+            index! - 1 => index!
+            self -> runAt(index!, client)
+        }
+    }
+
+    # Opens in their order the streams that had to wait.
+    openMore: mut self, client: mut quic.Client -> Unit uses Console {
+        true => isMoving!
+        isMoving! -> while {
+            0 => index!
+            0 => next!
+            index! < (self.jobs -> len) -> while {
+                self.jobs[index!].isOpen
+                    -> unless {
+                        next! == 0 or self.jobs[index!].number < self.jobs[next! - 1].number
+                            -> if { index! + 1 => next! }
+                    }
+                index! + 1 => index!
+            }
+            next! > 0 -> unless { return }
+            self.jobs -> len => before
+            self.jobs[next! - 1].number => number
+            self -> runAt(next! - 1, client)
+            (self.jobs -> len) < before or self -> hasOpened(number) => isMoving!
+        }
+    }
+
+    # The ID of the stream with this number of the script.
+    idOf: self, number: Int -> Option<UInt64> {
+        0 => index!
+        index! < (self.jobs -> len) -> while {
+            self.jobs[index!].number == number and self.jobs[index!].isOpen
+                -> if { Option<UInt64>.Some(self.jobs[index!].id) -> return }
+            index! + 1 => index!
+        }
+        Option<UInt64>.None
+    }
+
+    # Notes that the script has given up one direction of a stream.
+    giveUp: mut self, number: Int, isSending: Bool, client: mut quic.Client -> Unit uses Console {
+        0 => index!
+        index! < (self.jobs -> len) and self.jobs[index!].number != number
+            -> while { index! + 1 => index! }
+        index! < (self.jobs -> len) -> unless { return }
+        (self.jobs -> len) - 1 => last
+        index! < last -> if { self.jobs -> exchange(index!, last) }
+        self.jobs -> take(last) => job!
+        isSending -> if { true => job!.hasSent } else { true => job!.hasRead }
+        self.jobs -> push(job!)
+        self -> runAt(last, client)
+    }
+
+    hasOpened: self, number: Int -> Bool {
+        0 => index!
+        index! < (self.jobs -> len) -> while {
+            self.jobs[index!].number == number -> if { self.jobs[index!].isOpen -> return }
+            index! + 1 => index!
+        }
+        true
+    }
+
+    # Handles one event. None when the time of `limit` is over.
+    step: mut self, client: mut quic.Client, limit: quic.Control -> Result<Bool, Text> uses Console, Network, Random, Clock {
+        client -> next(limit) -> when {
+            Ok(event) => event -> when {
+                Readable(id) { self -> run(id, client) }
+                Writable(id) { self -> run(id, client) }
+                Openable { self -> openMore(client) }
+                Delivered { true => self.isDelivered }
+                Closed(ending) {
+                    causeOf(ending.cause) => cause
+                    say("ended $cause $(ending.code)")
+                    true => self.isEnded
+                }
+                Established { Result<Bool, Text>.Err("established") -> return }
+                None { Result<Bool, Text>.Err("none") -> return }
+            }
+            Err(error) => error -> when {
+                TimedOut { Result<Bool, Text>.Ok(false) -> return }
+                else { Result<Bool, Text>.Err(describe(error)) -> return }
+            }
+        }
+        self.busy > 0 -> if { work(self.busy)? }
+        Result<Bool, Text>.Ok(true)
+    }
+
+    add: mut self, job: move Job, client: mut quic.Client -> Unit uses Console {
+        self.jobs -> push(job)
+        self -> openMore(client)
+    }
+}
+
+# Lets the time pass without a call of the library, as a program does that is busy.
+work milliseconds: Int -> Result<Unit, Text> uses Clock {
+    control(milliseconds, false)? => limit
+    true => isWorking!
+    isWorking! -> while {
+        limit.deadline -> remaining(time.monotonicClock() -> now) -> when {
+            Ok(left) { (left -> asMilliseconds) > 0 => isWorking! }
+            Err(_) { false => isWorking! }
+        }
+    }
+    Result<Unit, Text>.Ok
+}
+
+parseStep line: Text -> Step {
+    find(line, ' ') => split
+    line -> slice(0, split) => name
+    after(line, split) => rest!
+    [Int; ~] => numbers!
+    # The last words can be a line for the server.
+    true => isReading!
+    isReading! -> while {
+        find(rest!, ' ') => end
+        numberOf(rest! -> slice(0, end)) => number
+        number >= 0 -> if {
+            numbers! -> push(number)
+            after(rest!, end) => rest!
+        } else { false => isReading! }
+    }
+    Step { name: name, numbers: numbers!, rest: rest! }
+}
+
+numberAt step: Step, index: Int -> Int {
+    index < (step.numbers -> len) -> if { step.numbers[index] } else { 0 }
+}
+
+# Does one line of the script. Returns whether the script goes on.
+perform state: mut State, step: Step, client: mut quic.Client, whole: quic.Control -> Result<Bool, Text> uses Console, Network, Random, Clock {
+    numberAt(step, 0) => first
+    step.name == "request" or step.name == "post" -> if {
+        step.name == "request" => isRequest
+        state.created + 1 => state.created
+        createJob(state.created, isRequest) => job!
+        isRequest -> if { appendText(job!.output, step.rest) } else { true => job!.hasRead }
+        first => job!.patternEnd
+        state -> add(job!, client)
+        Result<Bool, Text>.Ok(true) -> return
+    }
+    # Until all streams have ended.
+    step.name == "wait" -> if {
+        (state.jobs -> len) > 0 and not state.isEnded
+            -> while {
+                state -> step(client, whole)?
+                    -> unless { Result<Bool, Text>.Err("timed-out") -> return }
+            }
+        Result<Bool, Text>.Ok(not state.isEnded) -> return
+    }
+    # Until the connection has ended.
+    step.name == "end" -> if {
+        not state.isEnded -> while {
+            state -> step(client, whole)?
+                -> unless { Result<Bool, Text>.Err("timed-out") -> return }
+        }
+        Result<Bool, Text>.Ok(false) -> return
+    }
+    # For some milliseconds.
+    step.name == "run" -> if {
+        control(first, false)? => limit
+        true => isRunning!
+        isRunning! and not state.isEnded
+            -> while { state -> step(client, limit)? => isRunning! }
+        Result<Bool, Text>.Ok(not state.isEnded) -> return
+    }
+    step.name == "work" -> if {
+        work(first)?
+        Result<Bool, Text>.Ok(true) -> return
+    }
+    step.name == "pause" -> if {
+        true => state.isPaused
+        Result<Bool, Text>.Ok(true) -> return
+    }
+    step.name == "resume" -> if {
+        false => state.isPaused
+        state -> runAll(client)
+        Result<Bool, Text>.Ok(true) -> return
+    }
+    step.name == "reset" or step.name == "stop" -> if {
+        state -> idOf(first) -> when {
+            Some(id) { id }
+            None { Result<Bool, Text>.Err("stream") -> return }
+        } => id
+        UInt64(numberAt(step, 1)) => code
+        step.name == "reset" -> if {
+            client -> reset(id, code)
+            state -> giveUp(first, true, client)
+        } else {
+            client -> stopSending(id, code)
+            state -> giveUp(first, false, client)
+        }
+        Result<Bool, Text>.Ok(true) -> return
+    }
+    # Until the server has everything, without a look at the events.
+    step.name == "deliver" -> if {
+        client -> deliver(whole) -> when {
+            Ok(isDelivered) {
+                isDelivered -> if { say("delivered") } else { say("undelivered") }
+                Result<Bool, Text>.Ok(true) -> return
+            }
+            Err(error) { Result<Bool, Text>.Err(describe(error)) -> return }
+        }
+    }
+    step.name == "await" -> if {
+        false => state.isDelivered
+        client -> awaitDelivery
+        not state.isDelivered and not state.isEnded -> while {
+            state -> step(client, whole)?
+                -> unless { Result<Bool, Text>.Err("timed-out") -> return }
+        }
+        state.isDelivered -> if { say("delivered") }
+        Result<Bool, Text>.Ok(not state.isEnded) -> return
+    }
+    step.name == "keep" -> if {
+        client -> setKeepAlive(first == 1)
+        Result<Bool, Text>.Ok(true) -> return
+    }
+    # One round, and the streams that have waited for more than `first` rounds.
+    step.name == "stalled" -> if {
+        [UInt64; ~] => stalled!
+        step.rest == "-1" -> if { -1 } else { first } => limit
+        client -> findStalled(limit, 1, stalled!)
+        "stalled" -> print
+        stalled! -> each id { " $id" -> print }
+        say("")
+        Result<Bool, Text>.Ok(true) -> return
+    }
+    step.name == "readable" -> if {
+        state -> idOf(first) -> when {
+            Some(id) { id }
+            None { Result<Bool, Text>.Err("stream") -> return }
+        } => id
+        client -> isReadable(id) => isReadable
+        say("readable $isReadable")
+        Result<Bool, Text>.Ok(true) -> return
+    }
+    step.name == "leave" -> if {
+        client -> closeConnection(UInt64(first))
+        Result<Bool, Text>.Ok(true) -> return
+    }
+    step.name == "openable" -> if {
+        client -> openableStreams(true) => both
+        client -> openableStreams(false) => single
+        say("openable $both $single")
+        Result<Bool, Text>.Ok(true) -> return
+    }
+    # A call with a deadline in the past, and one that was cancelled.
+    step.name == "late" -> if {
+        control(0, false)? => late
+        state -> step(client, late)? => hasEvent
+        say("late $hasEvent")
+        Result<Bool, Text>.Ok(true) -> return
+    }
+    step.name == "cancelled" -> if {
+        control(1_000, true)? => cancelled
+        client -> next(cancelled) -> when {
+            Ok(_) { say("event") }
+            Err(error) { say(describe(error)) }
+        }
+        Result<Bool, Text>.Ok(true) -> return
+    }
+    # A call after the end.
+    step.name == "again" -> if {
+        client -> next(whole) -> when {
+            Ok(_) { say("event") }
+            Err(error) {
+                "again " -> print
+                say(describe(error))
+            }
+        }
+        Result<Bool, Text>.Ok(false) -> return
+    }
+    Result<Bool, Text>.Err("script")
+}
+
+portOf address: net.Endpoint -> Int => address -> when {
+    V4(value) { Int(value.port) }
+    V6(value) { Int(value.port) }
+}
+
+# Does the script. Returns the code of its line `close`, 0 without one, or None after
+# a failure.
+follow script: Text, busy: Int, client: mut quic.Client, whole: quic.Control -> Option<Int> uses Console, Network, Random, Clock {
+    [Job; ~] => jobs
+    State { jobs: jobs, created: 0, isPaused: false, isDelivered: false, isEnded: false, busy: busy } => state!
+    script => rest!
+    0 => code!
+    true => isGoing!
+    isGoing! and (rest! -> len) > 0 -> while {
+        find(rest!, 10) => end
+        parseStep(rest! -> slice(0, end)) => step
+        after(rest!, end) => rest!
+        step.name == "close" -> if {
+            numberAt(step, 0) => code!
+            false => isGoing!
+        } else {
+            (step.name -> len) > 0 -> if {
+                perform(state!, step, client, whole) -> when {
+                    Ok(goesOn) { goesOn => isGoing! }
+                    Err(reason) {
+                        say("failed $reason")
+                        Option<Int>.None -> return
+                    }
+                }
+            }
+        }
+        # Some lines are for a connection that has ended.
+        state!.isEnded and (rest! -> len) > 0 -> if { true => isGoing! }
+    }
+    Option<Int>.Some(code!)
+}
+
+openClient settings: Settings -> Result<quic.Client, Text> uses Console, File, Network, Random, Clock {
+    connect(settings)? => client
+    client -> protocolIs([101, 99, 104, 111])
+        -> unless { Result<quic.Client, Text>.Err("protocol") -> return }
+    client -> remoteEndpoint => remote
+    portOf(remote) == settings.port
+        -> unless { Result<quic.Client, Text>.Err("remote") -> return }
+    client -> localEndpoint -> when {
+        Ok(local) {
+            portOf(local) => port
+            port > 0 and (settings.local == 0 or port == settings.local)
+                -> unless { Result<quic.Client, Text>.Err("local") -> return }
+        }
+        Err(error) { Result<quic.Client, Text>.Err(describe(error)) -> return }
+    }
+    Result<quic.Client, Text>.Ok(client)
+}
+
+run settings: Settings -> Bool uses Console, File, Network, Random, Clock {
+    control(settings.seconds * 1_000, false) -> when {
+        Ok(value) { value }
+        Err(_) { false -> return }
+    } => whole
+    openClient(settings) -> when {
+        Ok(value) { value }
+        Err(reason) {
+            say("failed $reason")
+            false -> return
+        }
+    } => client!
+    (client! -> version) == 1 -> if { 1 } else { 2 } => version
+    say("connected $version")
+    "script.txt" -> file.mapText => script
+    follow(script -> slice(0, script -> len), settings.busy, client!, whole) => code
+    code -> when {
+        Some(value) { value }
+        None { 0 }
+    } => value
+    client! -> close(UInt64(value))
+    code -> when {
+        Some(_) { true }
+        None { false }
+    }
+}
+
+main {
+    readSettings() -> when {
+        Some(settings) {
+            run(settings) -> if { say("done") } else { process.exit(1) }
+        }
+        None {
+            say("failed arguments")
+            process.exit(1)
+        }
+    }
+}

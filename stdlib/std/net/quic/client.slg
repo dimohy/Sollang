@@ -1,0 +1,675 @@
+namespace std.net.quic.client
+
+import std.crypto.random
+import std.io.async as asyncio
+import std.net
+import std.net.quic.client as model
+import std.net.quic.core
+import std.net.quic.error as errors
+import std.net.quic.streams
+import std.net.socket
+import std.net.tls.client as tls
+import std.net.tls.hello as hello
+import std.time
+
+# A QUIC client for versions 1 and 2 with one connection on its own UDP socket
+# (RFC 9000, RFC 9001, RFC 9002, RFC 9368, RFC 9369). `connect` returns once the
+# server has shown its certificate and the handshake is complete. The program calls
+# `next` in a loop then, which receives, answers and repeats packets and returns what
+# happened. No other call waits, apart from `connect`, `deliver` and `close`, so a
+# program that works for a long time between two calls of `next` delays the
+# connection.
+
+public struct Options {
+    # Where the client receives. The address decides the way to the server, and port 0
+    # means any free one.
+    public local: net.Endpoint
+    # An address of the same family as `local`, with a port.
+    public peer: net.Endpoint
+    # The certificates that the client trusts, the name that the server has to prove,
+    # and the time of day. `connect` refuses a host with a port or with brackets.
+    public verifier: tls.Verifier
+    # The application protocols in the order of preference. The server has to choose
+    # one of them.
+    public protocols: hello.Protocols
+    # The QUIC versions in the order of preference: 1 and that of RFC 9369, each at
+    # most once. The client begins with the first one. A server that does not speak it,
+    # or prefers another one of them, gets that one.
+    public versions: [UInt32; ~]
+    # What the server may send. A client of most protocols allows the server few or no
+    # bidirectional streams.
+    public limits: streams.Limits
+    # Ends a connection without packets. Zero means no limit from this side.
+    public idleTimeout: time.Duration
+    # Ends a handshake for which the server has sent nothing for so long, or that is
+    # not complete after three times as long.
+    public handshakeTimeout: time.Duration
+    # Packets under one key before the client updates its keys.
+    public keyUpdateAfter: UInt64
+}
+
+public struct Control {
+    public deadline: time.Deadline
+    public cancellation: asyncio.Cancellation
+}
+
+public enum Error {
+    InvalidOptions
+    # The operating system has no random bytes.
+    Random
+    Socket(socket.SocketError)
+    Deadline(time.Error)
+    TimedOut
+    Cancelled
+    # The connection has ended, or `connect` did not complete the handshake.
+    Closed(core.Ending)
+}
+
+public struct Client {
+    socket: socket.UdpSocket
+    peer: net.Endpoint
+    state: core.Connection
+    start: time.MonotonicInstant
+    incoming: [UInt8; ~]
+    # At most one datagram that the socket did not take yet.
+    blocked: [core.Datagram; ~]
+    # Whether the socket has ever taken a datagram.
+    hasSent: Bool
+    # When datagrams were sent last, and when the last round of `serve` ended.
+    transmittedAt: UInt64
+    servedAt: UInt64
+    # The latest rounds in a row after which more datagrams may wait in the socket.
+    fullRounds: Int
+    # How much later than asked for the system ends a wait: up to a tick of its
+    # clock, which is 16 milliseconds for some.
+    lateness: UInt64
+    # Why the connection has ended, once the program knows it.
+    ended: Option<core.Ending>
+}
+
+never: -> UInt64 => 18_446_744_073_709_551_615
+
+# Datagrams that are received, or sent, before the other gets its turn.
+roundLimit: -> Int => 64
+
+# Rounds with as many datagrams as a round can have before the timers run
+# nevertheless.
+patientRounds: -> Int => 16
+
+# Milliseconds that `close` waits at most until a full socket takes a datagram again.
+closingPatience: -> Long => 100
+
+# How long the program can handle events before datagrams are received again.
+eventTime: -> UInt64 => 5_000
+
+# Bytes of datagrams that may wait in the socket. A server can send a whole window at
+# once while the program works.
+waitingBytes: -> Int => 4_194_304
+
+# Any free port of any address of the same family.
+anyEndpoint peer: net.Endpoint -> net.Endpoint => peer -> when {
+    V4(_) { net.Endpoint.V4(net.Ipv4Endpoint { address: net.Ipv4Address { a: 0, b: 0, c: 0, d: 0 }, port: 0 }) }
+    V6(_) {
+        net.Ipv6Address { a: 0, b: 0, c: 0, d: 0, e: 0, f: 0, g: 0, h: 0 } => address
+        net.Endpoint.V6(net.Ipv6Endpoint { address: address, port: 0, flowInfo: 0, scopeId: 0 })
+    }
+}
+
+# A client for the server at `peer`, which gets the limits of usual clients and may
+# open unidirectional streams only.
+public options peer: net.Endpoint, verifier: move tls.Verifier, protocols: move hello.Protocols -> Options {
+    [UInt32; ~] => versions!
+    core.versions() => known
+    versions! -> push(known[0])
+    versions! -> push(known[1])
+    Options {
+        local: anyEndpoint(peer)
+        peer: peer
+        verifier: verifier
+        protocols: protocols
+        versions: versions!
+        limits: streams.Limits {
+            connectionWindow: 1_048_576
+            streamWindow: 262_144
+            bidirectionalStreams: 0
+            unidirectionalStreams: 16
+            streamSendBuffer: 262_144
+            connectionSendBuffer: 1_048_576
+        }
+        idleTimeout: duration(30_000)
+        handshakeTimeout: duration(10_000)
+        keyUpdateAfter: 4_194_304
+    }
+}
+
+duration milliseconds: Long -> time.Duration {
+    time.milliseconds(milliseconds) -> when {
+        Ok(value) { value }
+        Err(_) { duration(0) }
+    }
+}
+
+# Times that are too long for the clock last for ever.
+microseconds value: time.Duration -> UInt64 {
+    UInt64(value -> asMilliseconds) => count
+    count < never() / 1_000 -> if { count * 1_000 } else { never() }
+}
+
+smaller left: UInt64, right: UInt64 -> UInt64 {
+    left < right -> if { left } else { right }
+}
+
+larger left: UInt64, right: UInt64 -> UInt64 {
+    left > right -> if { left } else { right }
+}
+
+failed error: Error -> Result<Client, Error> => Result<Client, Error>.Err(error)
+
+done: -> Result<Unit, Error> => Result<Unit, Error>.Ok
+
+# Milliseconds until the deadline of the caller.
+remaining control: Control -> Result<Long, Error> uses Clock {
+    control.deadline -> remaining(time.monotonicClock() -> now) -> when {
+        Ok(value) { Result<Long, Error>.Ok(value -> asMilliseconds) }
+        Err(error) { Result<Long, Error>.Err(model.Error.Deadline(error)) }
+    }
+}
+
+# Whether a socket of `local` can send to `peer`.
+canReach local: net.Endpoint, peer: net.Endpoint -> Bool => peer -> when {
+    V4(remote) => local -> when {
+        V4(_) { remote.port > 0 }
+        V6(_) { false }
+    }
+    V6(remote) => local -> when {
+        V4(_) { false }
+        V6(_) { remote.port > 0 }
+    }
+}
+
+# Asks for more room than the usual 64 or 208 KiB, and that nobody on the way divides
+# a datagram (RFC 9000 14). A system that refuses one of them does no harm.
+prepare bound: ref socket.UdpSocket -> Bool uses Network {
+    bound -> setReceiveBuffer(waitingBytes()) -> when {
+        Ok(_) { true }
+        Err(_) { false }
+    } => hasRoom
+    bound -> setDontFragment(true) -> when {
+        Ok(_) { hasRoom }
+        Err(_) { false }
+    }
+}
+
+# Errors of Windows that concern an earlier datagram and not the socket: WSAENETRESET,
+# WSAEMSGSIZE, WSAEHOSTUNREACH and WSAENETUNREACH.
+isAboutDatagram code: Int32 -> Bool {
+    code == 10_052 or code == 10_040 or code == 10_065 or code == 10_051
+}
+
+impl Options {
+    # Reaches the server and completes the handshake. A server that cannot be reached
+    # gives the HandshakeTimeout ending, because what the network reports about that
+    # can be false, unless the system knows no way for the first datagram. When the time
+    # of `control` is over first, the server is told that the attempt has ended.
+    public connect: move self, control: Control -> Result<Client, Error> uses Network, Clock, Random {
+        control.cancellation.requested
+            -> if { failed(model.Error.Cancelled) -> return }
+        remaining(control)? => left
+        left > 0 -> unless { failed(model.Error.TimedOut) -> return }
+        self.peer => peer
+        self.local => local
+        core.ClientSettings {
+            versions: self.versions
+            protocols: self.protocols
+            limits: self.limits
+            idleTimeout: microseconds(self.idleTimeout)
+            handshakeTimeout: microseconds(self.handshakeTimeout)
+            keyUpdateAfter: self.keyUpdateAfter
+        } => settings
+        settings -> isUsable and (self.verifier.host -> len) > 0
+            and local -> canReach(peer)
+            -> unless { failed(model.Error.InvalidOptions) -> return }
+        settings -> start(peer, self.verifier, 1_000) -> when {
+            Ok(value) { value }
+            Err(code) {
+                # The name of the server is the only thing left that can be wrong.
+                code == errors.cryptoError(47)
+                    -> if { model.Error.InvalidOptions } else { model.Error.Random } => error
+                failed(error) -> return
+            }
+        } => state
+        socket.DatagramBindOptions { endpoint: local, reuseAddress: false } -> bind -> when {
+            Ok(value) { value }
+            Err(error) { failed(model.Error.Socket(error)) -> return }
+        } => bound
+        bound -> setNonblocking(true) -> when {
+            Ok(_) {}
+            Err(error) { failed(model.Error.Socket(error)) -> return }
+        }
+        prepare(bound) => hasEverything
+        [UInt8; ~] => incoming!
+        incoming! -> reserve(core.datagramLimit())
+        [core.Datagram; ~] => blocked
+        Client {
+            socket: bound
+            peer: peer
+            state: state
+            start: time.monotonicClock() -> now
+            incoming: incoming!
+            blocked: blocked
+            hasSent: false
+            transmittedAt: 0
+            servedAt: 0
+            fullRounds: 0
+            lateness: 16_000
+            ended: Option<core.Ending>.None
+        } => client!
+        client! -> next(control) -> when {
+            Ok(event) => event -> when {
+                Closed(ending) { failed(model.Error.Closed(ending)) }
+                # The first event of a connection that has not ended is Established.
+                else { Result<Client, Error>.Ok(client!) }
+            }
+            Err(error) {
+                client! -> close(0)
+                failed(error)
+            }
+        }
+    }
+}
+
+impl Client {
+    public localEndpoint: self -> Result<net.Endpoint, Error> uses Network {
+        self.socket -> localEndpoint -> when {
+            Ok(value) { Result<net.Endpoint, Error>.Ok(value) }
+            Err(error) { Result<net.Endpoint, Error>.Err(model.Error.Socket(error)) }
+        }
+    }
+
+    # The address of the server, which never changes.
+    public remoteEndpoint: self -> net.Endpoint => self.peer
+
+    # Whether the server has chosen the application protocol `name`.
+    public protocolIs: self, name: [UInt8] -> Bool => self.state -> protocolIs(name)
+
+    # The QUIC version of the connection.
+    public version: self -> UInt32 => self.state -> version
+
+    # Microseconds since the start of the client.
+    clock: self -> UInt64 uses Clock {
+        time.monotonicClock() -> now -> durationSince(self.start) -> when {
+            Ok(value) { microseconds(value) + 1_000 }
+            Err(_) { 1_000 }
+        }
+    }
+
+    # ---- Datagrams
+
+    # Whether the socket has taken the datagram, or refused it for good, which is
+    # like a loss on the way. Only the first datagram of all makes such a refusal an
+    # error, because then there is no way to the server.
+    send: mut self, bytes: ref [UInt8; ~] -> Result<Bool, Error> uses Network {
+        self.socket -> sendTo(self.peer, bytes) -> when {
+            Ok(_) {
+                true => self.hasSent
+                Result<Bool, Error>.Ok(true)
+            }
+            Err(error) => error.kind -> when {
+                WouldBlock { Result<Bool, Error>.Ok(false) }
+                Interrupted { Result<Bool, Error>.Ok(false) }
+                else {
+                    self.hasSent
+                        -> if { Result<Bool, Error>.Ok(true) } else { Result<Bool, Error>.Err(model.Error.Socket(error)) }
+                }
+            }
+        }
+    }
+
+    # Sends at most `roundLimit` datagrams. Returns whether there can be more to send
+    # at once.
+    transmit: mut self, now: UInt64 -> Result<Bool, Error> uses Network {
+        now => self.transmittedAt
+        self -> sendBlocked? -> unless { Result<Bool, Error>.Ok(false) -> return }
+        0 => count!
+        count! < roundLimit() -> while {
+            self.state -> nextDatagram(now) -> when {
+                Some(datagram) { datagram }
+                None { Result<Bool, Error>.Ok(false) -> return }
+            } => datagram
+            self -> send(datagram.bytes)? -> unless {
+                self.blocked -> push(datagram)
+                Result<Bool, Error>.Ok(false) -> return
+            }
+            count! + 1 => count!
+        }
+        Result<Bool, Error>.Ok(true)
+    }
+
+    # Whether no datagram waits for the socket any more.
+    sendBlocked: mut self -> Result<Bool, Error> uses Network {
+        (self.blocked -> len) > 0 -> unless { Result<Bool, Error>.Ok(true) -> return }
+        self.blocked -> take(0) => waiting
+        self -> send(waiting.bytes)? -> if { Result<Bool, Error>.Ok(true) -> return }
+        self.blocked -> push(waiting)
+        Result<Bool, Error>.Ok(false)
+    }
+
+    # Receives at most `roundLimit` datagrams and returns their number.
+    receiveAll: mut self, now: UInt64 -> Result<Int, Error> uses Network, Random {
+        0 => count!
+        count! < roundLimit() -> while {
+            self.socket -> receiveFromInto(self.incoming) -> when {
+                Ok(receipt) {
+                    receipt.truncated
+                        -> unless { self.state -> receiveFromServer(self.incoming, receipt.source, now) }
+                }
+                Err(error) => error.kind -> when {
+                    WouldBlock { Result<Int, Error>.Ok(count!) -> return }
+                    # Anybody can send the message that an earlier datagram did not reach
+                    # the server.
+                    ConnectionReset {}
+                    ConnectionRefused {}
+                    Interrupted {}
+                    TimedOut {}
+                    else {
+                        isAboutDatagram(error.code)
+                            -> unless { Result<Int, Error>.Err(model.Error.Socket(error)) -> return }
+                    }
+                }
+            }
+            count! + 1 => count!
+        }
+        Result<Int, Error>.Ok(count!)
+    }
+
+    # Gives the server the connection IDs that it can still use.
+    supplyIds: mut self -> Result<Unit, Error> uses Random {
+        self.state -> missingIds => count
+        count > 0 -> unless { done() -> return }
+        random.secure() -> bytes(UIntSize(28 * count)) -> when {
+            Ok(bytes) { bytes }
+            Err(_) { Result<Unit, Error>.Err(model.Error.Random) -> return }
+        } => bytes
+        0 => added!
+        added! < count -> while {
+            added! * 28 => start
+            [UInt8(0); 12] => id!
+            0 => index!
+            index! < 12 -> while {
+                bytes[start + index!] => id![index!]
+                index! + 1 => index!
+            }
+            [UInt8(0); 16] => token!
+            0 => index!
+            index! < 16 -> while {
+                bytes[start + 12 + index!] => token![index!]
+                index! + 1 => index!
+            }
+            self.state -> addId(id!, token!)
+            added! + 1 => added!
+        }
+        done()
+    }
+
+    # ---- The program's side
+
+    # Returns the next event. The first one is Established, or Closed when the
+    # handshake failed. A deadline in the past makes one round without waiting. What the
+    # program has written, and the credit for what it has read, leave with the next
+    # call; make one before the program works for long. Once Closed was returned, every
+    # further call returns that ending as an error. The client stays usable after every
+    # other error. One of the socket can come again at once.
+    public next: mut self, control: Control -> Result<core.Event, Error> uses Network, Clock, Random {
+        self.ended -> when {
+            Some(ending) { Result<core.Event, Error>.Err(model.Error.Closed(ending)) -> return }
+            None {}
+        }
+        control.cancellation.requested
+            -> if { Result<core.Event, Error>.Err(model.Error.Cancelled) -> return }
+        self -> clock => now
+        # Datagrams do not wait until the program has handled every event, and nothing
+        # that arrives can change an end that this side has decided.
+        now - self.servedAt >= eventTime() => isLate!
+        not isLate! or (self.state -> isClosing)
+            -> if {
+                # What the program wrote waits at most one tick of the clock for more.
+                now > self.transmittedAt -> if { self -> transmit(now)? => hasMore }
+                self -> takeEvent -> when {
+                    Some(event) { Result<core.Event, Error>.Ok(event) -> return }
+                    None {}
+                }
+            }
+        true -> while {
+            isLate! -> if { self -> serveAll? } else { self -> serve? } => isBusy
+            false => isLate!
+            self -> takeEvent -> when {
+                Some(event) { Result<core.Event, Error>.Ok(event) -> return }
+                None {}
+            }
+            remaining(control)? => left
+            left > 0 -> unless { Result<core.Event, Error>.Err(model.Error.TimedOut) -> return }
+            isBusy -> unless { self -> wait(left)? }
+        }
+        Result<core.Event, Error>.Err(model.Error.TimedOut)
+    }
+
+    takeEvent: mut self -> Option<core.Event> uses Network, Clock {
+        self.state -> takeEvent => event
+        event -> when {
+            None { Option<core.Event>.None }
+            Closed(ending) {
+                Option<core.Ending>.Some(ending) => self.ended
+                # `next` does nothing more after this.
+                self.state -> isClosing -> if { self -> tellEnd }
+                Option<core.Event>.Some(core.Event.Closed(ending))
+            }
+            else { Option<core.Event>.Some(event) }
+        }
+    }
+
+    # Serves until the socket is empty, but not for longer than the program may handle
+    # events. The server can send a whole window while a program works for long after an
+    # event, and with a single round it would wait for the program again after every
+    # `roundLimit` datagrams. A quick program reads between the rounds instead, so that
+    # the server hears of new credit before it has used up the old one.
+    serveAll: mut self -> Result<Bool, Error> uses Network, Clock, Random {
+        self -> clock => start
+        self -> serve? => isBusy!
+        self.fullRounds > 0 and self.servedAt - start < eventTime()
+            -> while { self -> serve? => isBusy! }
+        Result<Bool, Error>.Ok(isBusy!)
+    }
+
+    # Receives, runs the timers and sends. Returns whether there is more to do at
+    # once.
+    serve: mut self -> Result<Bool, Error> uses Network, Clock, Random {
+        self.state -> setLateness(self.lateness)
+        self -> clock => now
+        self -> receiveAll(now)? => count
+        # A timer first has to know what has arrived in time, but not for ever.
+        count < roundLimit() or self.fullRounds >= patientRounds() => isDue
+        isDue -> if { 0 } else { self.fullRounds + 1 } => self.fullRounds
+        self -> clock => later
+        isDue and (self.state -> deadline) <= later
+            -> if { self.state -> onDeadline(later) }
+        self -> supplyIds?
+        self -> transmit(later)? => hasMore
+        self -> clock => servedAt
+        servedAt => self.servedAt
+        Result<Bool, Error>.Ok(count > 0 or hasMore)
+    }
+
+    # Waits for the socket, at most `left` milliseconds and until the next timer.
+    wait: mut self, left: Long -> Result<Unit, Error> uses Network, Clock {
+        self -> clock => start
+        self.state -> deadline => deadline
+        deadline > start -> if { (deadline - start + 999) / 1_000 } else { UInt64(0) } => due
+        left < 60_000 -> if { left } else { Long(60_000) } => limit
+        due < UInt64(limit) -> if { Long(due) } else { limit } => delay!
+        socket.PollMode.Read => mode!
+        (self.blocked -> len) > 0 -> if {
+            socket.PollMode.Write => mode!
+            # A timer that is due cannot send now either.
+            delay! == 0 -> if { 1 => delay! }
+        }
+        delay! > 0 -> unless { done() -> return }
+        self.socket -> poll(mode!, Option<time.Duration>.Some(duration(delay!))) -> when {
+            Ok(isReady) {
+                isReady -> unless { self -> noteLateness(start + UInt64(delay!) * 1_000) }
+                done()
+            }
+            Err(error) => error.kind -> when {
+                Interrupted { done() }
+                else { Result<Unit, Error>.Err(model.Error.Socket(error)) }
+            }
+        }
+    }
+
+    # Learns from a wait that should have ended at `expected`. A single late one
+    # counts for some time.
+    noteLateness: mut self, expected: UInt64 -> Unit uses Clock {
+        self -> clock => now
+        now > expected -> if { now - expected } else { UInt64(0) } => late
+        larger(smaller(late, 100_000), self.lateness - self.lateness / 8) => lateness
+        lateness => self.lateness
+    }
+
+    # Sends what can leave now, without waiting. `next` does this as well.
+    public flush: mut self -> Result<Unit, Error> uses Network, Clock {
+        self -> clock => now
+        self -> transmit(now)? => hasMore!
+        hasMore! -> while { self -> transmit(now)? => hasMore! }
+        done()
+    }
+
+    # Opens a stream. None when the connection has ended or the server allows no more
+    # streams now. An Openable event tells when it does again.
+    public openStream: mut self, bidirectional: Bool -> Option<UInt64> => self.state -> openStream(bidirectional)
+
+    # How many more streams of this kind the server allows now.
+    public openableStreams: self, bidirectional: Bool -> UInt64 => self.state -> openableStreams(bidirectional)
+
+    # Appends at most `maxBytes` bytes of a stream to `output`. After a Readable event
+    # the program calls it until it returns something else than data, because the event
+    # returns only after more has arrived. What arrived before the connection ended can
+    # still be read, whoever ended it; its Readable events come before Closed. After
+    # `closeConnection` it can be read as well, but there are no more events for it.
+    public read: mut self, id: UInt64, output: mut [UInt8; ~], maxBytes: Int -> streams.ReadResult {
+        self.state -> read(id, output, maxBytes)
+    }
+
+    # Writes `length` bytes from `start` on to a stream. The result tells how many
+    # were taken; for the others there will be a Writable event.
+    public write: mut self, id: UInt64, bytes: [UInt8], start: Int, length: Int -> streams.WriteResult {
+        self.state -> write(id, bytes, start, length)
+    }
+
+    # Ends the direction to the server after what was written.
+    public finish: mut self, id: UInt64 -> Bool => self.state -> finish(id)
+
+    # Gives up the direction to the server with an application code.
+    public reset: mut self, id: UInt64, code: UInt64 -> Unit => self.state -> reset(id, code)
+
+    # Asks the server to send nothing more on a stream, with an application code.
+    public stopSending: mut self, id: UInt64, code: UInt64 -> Unit => self.state -> stopSending(id, code)
+
+    # Whether `read` would return something else than Waiting now.
+    public isReadable: self, id: UInt64 -> Bool => self.state -> isReadable(id)
+
+    # Whether a byte of a stream has ever left, or a reset. The server cannot know what
+    # an own stream of the client is for before that, although it can already write on
+    # it. True for a stream that is over, and once the connection has ended.
+    public hasLeft: self, id: UInt64 -> Bool => self.state -> hasLeft(id)
+
+    # For a time limit on a server that does not take what was written. Each call is a
+    # round for every stream with bytes that the server has not acknowledged, unless they
+    # only wait for their turn: a stream that has not used up its own credit has no round
+    # when the server has let all streams together go on by at least `least` bytes since
+    # the last call for which that was so. It does that with acknowledgments and with
+    # credit for the connection. The count of a stream begins again whenever there is no
+    # round for it, and with new credit for it. Appends the streams that have waited for
+    # more than `limit` rounds.
+    public findStalled: mut self, limit: Int, least: UInt64, output: mut [UInt64; ~] -> Unit {
+        self.state -> findStalled(limit, least, output)
+    }
+
+    # Whether the server has acknowledged every byte that was written to a stream so far.
+    # Its end does not count. True for a stream that is over, and once the connection has
+    # ended.
+    public isAcknowledged: self, id: UInt64 -> Bool => self.state -> isAcknowledged(id)
+
+    # How many bytes have arrived on all streams of one kind so far, for a time limit on a
+    # server that sends nothing. While the number grows it is at work, if only for other
+    # streams than the one that waits. Bytes behind a gap count when the gap is closed, and
+    # those of a stream that the client has asked to stop do not count. 0 once the
+    # connection has ended.
+    public received: self, bidirectional: Bool -> UInt64 => self.state -> received(bidirectional)
+
+    # Whether the server has used up its credit for all streams together with bytes that
+    # the program can read. It can send nothing then, however long a stream waits, until
+    # the program does that. A server that has left gaps can still send what is missing.
+    public isWindowFull: self -> Bool => self.state -> isWindowFull
+
+    # Whether the client asks the server for a sign of life with a PING when half of the
+    # idle timeout, the shorter one of both sides, has passed without a packet that
+    # has to be acknowledged. The idle timeout then ends the connection only when the
+    # server does not answer any more. False at first. The PING leaves in `next` or
+    # `deliver`, so they have to be called often enough.
+    public setKeepAlive: mut self, isKept: Bool -> Unit => self.state -> setKeepAlive(isKept)
+
+    # Makes a Delivered event once the server has acknowledged everything that was
+    # written to any stream until then, with the ends and the resets.
+    public awaitDelivery: mut self -> Unit => self.state -> awaitDelivery
+
+    # Whether the server has acknowledged everything that was written to any stream,
+    # with the ends and the resets. True once the connection has ended.
+    public isDelivered: self -> Bool => self.state -> isDelivered
+
+    # Serves the connection until everything is delivered, for a program that closes it
+    # next. False when the connection has ended before. Every event waits for `next`.
+    public deliver: mut self, control: Control -> Result<Bool, Error> uses Network, Clock, Random {
+        control.cancellation.requested
+            -> if { Result<Bool, Error>.Err(model.Error.Cancelled) -> return }
+        true -> while {
+            self -> serve? => isBusy
+            self.state -> isEstablished -> unless { Result<Bool, Error>.Ok(false) -> return }
+            self.state -> isDelivered -> if { Result<Bool, Error>.Ok(true) -> return }
+            remaining(control)? => left
+            left > 0 -> unless { Result<Bool, Error>.Err(model.Error.TimedOut) -> return }
+            isBusy -> unless { self -> wait(left)? }
+        }
+        Result<Bool, Error>.Err(model.Error.TimedOut)
+    }
+
+    # Sends the end of the connection, for which a full socket gets a moment.
+    tellEnd: mut self -> Unit uses Network, Clock {
+        self -> clock => now
+        now + UInt64(closingPatience()) * 1_000 => limit
+        self -> transmit(now) => sent!
+        (self.blocked -> len) > 0 and (self -> clock) < limit
+            -> while {
+                duration(closingPatience()) => patience
+                self.socket -> poll(socket.PollMode.Write, Option<time.Duration>.Some(patience)) => result
+                self -> transmit(now) => sent!
+            }
+    }
+
+    # Ends the connection with an application code below 2^62, like `close`, but
+    # keeps the client. The next call of `next` tells the server and returns Closed;
+    # Readable events that the program has not fetched until now do not come any more.
+    # Does nothing when the connection has already ended.
+    public closeConnection: mut self, code: UInt64 -> Unit uses Clock {
+        self -> clock => now
+        self.state -> close(code, now)
+    }
+
+    # Sends the server the end of the connection with an application code below 2^62
+    # and closes the socket. What the server has not received yet may be lost; `deliver`
+    # prevents that. Does not wait for the server, but a moment for a socket that is
+    # full.
+    public close: move self, code: UInt64 -> Unit uses Network, Clock {
+        self => client!
+        client! -> closeConnection(code)
+        client! -> tellEnd
+    }
+}

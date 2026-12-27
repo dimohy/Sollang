@@ -5032,6 +5032,84 @@ call while it lies in the past. `Probe.Space` asks for one or two packets that h
 be acknowledged, whatever the allowance is. An ACK of a number that was never sent is
 PROTOCOL_VIOLATION.
 
+## QUIC Client
+
+`std.net.quic.client` connects to one QUIC server with version 1 or 2 (RFC 9000, RFC
+9001, RFC 9002, RFC 9368, RFC 9369). Each client has its own UDP socket.
+`options(peer, verifier, protocols)` returns `Options`, and `Options.connect(control)`
+returns a `Client` once the server has proven its name with a certificate and the
+handshake is complete. `verifier` is a `std.net.tls.client` verifier with the trusted
+roots, the name or numeric address without brackets and port, and the time of day. The
+server has to choose one of `protocols` with ALPN. By default the server may open no
+bidirectional and 16 unidirectional streams, a connection without packets ends after 30
+seconds, and a handshake for which the server has sent nothing ends after 10 seconds, or
+after three times as long altogether. There is no 0-RTT data, session resumption,
+DATAGRAM frame, ECN mark or change of the own address. Session tickets, address tokens
+and a preferred address of the server are checked and ignored.
+
+`Options.versions` lists the versions in the order of preference, each at most once. The
+client begins with the first one. A server that prefers another one of the list changes
+to it within the same handshake, and after a Version Negotiation packet the client
+begins again with a version that both know. In each case the client checks that nobody
+on the way has made the server choose a worse version. `Client.version()` returns the
+result.
+
+`connect` returns `InvalidOptions` for an empty, repeated or unknown version, a wrong
+name, an empty list of protocols, the port 0, a peer whose address is of another family
+than `local`, a `handshakeTimeout` or `keyUpdateAfter` of zero, and limits that
+`streams.Limits` does not permit. `Socket` tells that the system has no way to the
+server, and `Closed` that the handshake has failed. When `control` ends first, the
+server is told, and the error is `TimedOut` or `Cancelled`. A server that does not
+answer gives the cause `HandshakeTimeout`; messages of the network that a port is closed
+are not trusted. An error that the client has found gives `LocalTransport` with a
+transport code. The codes from 0x100 to 0x1ff are 0x100 plus the TLS alert, for example
+0x12a for a certificate that is not accepted and 0x178 for a server that has chosen no
+application protocol.
+
+One thread serves the connection, as with the server. `Client.next(control)` sends,
+receives, repeats packets and runs timers until something has happened, and returns it
+as an event of `std.net.quic.core`. Apart from `connect`, `deliver` and, for a full
+socket, `close`, no other call waits, so a program that works for a long time between
+two calls of `next` delays the connection. What the program writes, and the credit for
+what it reads, leave with the next call of `next`; `flush()` sends what can leave at
+once. A deadline in the past makes one round without waiting. `TimedOut`, `Cancelled`
+and a socket error leave the client usable.
+
+`read`, `write`, `finish`, `reset`, `stopSending`, `awaitDelivery` and the events
+`Readable`, `Writable` and `Delivered` work as for the server, with the ID of a stream
+in the place of a `StreamId`. The first event of a stream that the server has opened is
+a `Readable`. `openStream(bidirectional)` returns `None` while the server allows no more
+streams, and an `Openable` event follows when it does; `openableStreams` tells how many
+it allows now. `findStalled(limit, least, output)`, `received(bidirectional)` and
+`isWindowFull()` work as for the server. `hasLeft(id)` tells whether a byte of a stream
+has ever left, and `isAcknowledged(id)` whether the server has acknowledged every byte
+that was written to it.
+`setKeepAlive(true)` sends a PING when half of the idle timeout, the shorter one of both
+sides, has passed without a packet that has to be acknowledged. The connection then goes
+on as long as the server answers and the program calls `next` often enough.
+
+`Closed` is the last event, and every later call of `next` returns the same ending as
+`Error.Closed`. Its cause tells who ended the connection, and its code is that of the
+CONNECTION_CLOSE frame. What had arrived before the server, the idle timeout or an error that the
+client has found ended the connection is not lost: its `Readable` events come before
+`Closed`, and `read` still returns it afterwards, then `Unknown` for a stream whose end
+never came.
+
+`closeConnection(code)` ends the connection and keeps the client: the next call of
+`next` tells the server and returns `Closed` with the cause `LocalApplication`. No
+`Readable` event comes any more, but data that has arrived can still be read.
+`close(code)` ends the connection at once and closes the socket. An application code is
+below 2^62. The server may lose what it has not acknowledged, also a reset or a request
+to stop that was not sent yet. A program that needs its data delivered calls
+`deliver(control)` before. It serves the connection until the server has acknowledged
+everything that was written, finished or reset until then, returns false when the
+connection has ended before, and keeps all events for `next`. What `write` has not taken
+is not included. An acknowledgement comes from the QUIC side of the server, not from its
+program. The one datagram with the close is not repeated, so a server that loses it
+notices the end by its idle timeout.
+
+`std.net.quic.initiator` holds the TLS handshake of the client without input or output.
+
 ## HTTP/3 Server
 
 `std.net.http.http3` serves HTTP/3 (RFC 9114) with QPACK (RFC 9204) on this QUIC
