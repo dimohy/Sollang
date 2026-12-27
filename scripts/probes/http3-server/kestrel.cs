@@ -34,7 +34,8 @@ if (options["kind"] + options["retry"] != 0) return Fail("an option that Kestrel
 var connections = new ConcurrentDictionary<MultiplexedConnectionContext, bool>();
 var ended = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
 using var certificate = ReadIdentity();
-var builder = WebApplication.CreateSlimBuilder();
+// The server watches its content root, which would be the whole repository.
+var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { ContentRootPath = AppContext.BaseDirectory });
 builder.Logging.ClearProviders();
 builder.Services.Configure<HostOptions>(host => host.ShutdownTimeout = TimeSpan.FromMilliseconds(options["drain"]));
 builder.WebHost.UseQuic(quic => quic.MaxBidirectionalStreamCount = (int)options["bidi"]).ConfigureKestrel(kestrel =>

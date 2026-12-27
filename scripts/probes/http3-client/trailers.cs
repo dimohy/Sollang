@@ -24,7 +24,8 @@ using var both = leaf.CopyWithPrivateKey(key);
 // Windows signs only with a key in a container; this one is deleted when the certificate is disposed.
 using var certificate = X509CertificateLoader.LoadPkcs12(both.Export(X509ContentType.Pfx), null);
 
-var builder = WebApplication.CreateSlimBuilder();
+// The server watches its content root, which would be the whole repository.
+var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { ContentRootPath = AppContext.BaseDirectory });
 builder.Logging.ClearProviders();
 builder.WebHost.UseQuic().ConfigureKestrel(kestrel => kestrel.Listen(IPAddress.Loopback, options["port"], listen =>
 {
