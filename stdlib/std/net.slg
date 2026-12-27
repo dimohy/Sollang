@@ -107,8 +107,9 @@ finishIpv4 a: Int, b: Int, c: Int, d: Int, partCount: Int -> Result<Ipv4Address,
 }
 
 # Parses exactly four decimal components. Empty components, signs, whitespace,
-# non-decimal characters, and values above 255 are rejected at the first
-# offending byte. DNS names are never accepted.
+# non-decimal characters, values above 255, and leading zeros, which some systems
+# read as octal numbers, are rejected at the first offending byte or at the start of
+# its component. DNS names are never accepted.
 public parseIpv4 text: Text -> Result<Ipv4Address, ParseError> {
     [Int(0); 4] => parts!
     0 => part!
@@ -127,9 +128,6 @@ public parseIpv4 text: Text -> Result<Ipv4Address, ParseError> {
             part! < 4 -> unless {
                 parseError(errors.Kind.WrongPartCount, index!) -> return
             }
-            value! <= 255 -> unless {
-                parseError(errors.Kind.InvalidPart, partStart!) -> return
-            }
             value! => parts![part!]
             part! + 1 => part!
             0 => value!
@@ -140,12 +138,30 @@ public parseIpv4 text: Text -> Result<Ipv4Address, ParseError> {
             digit >= '0' and digit <= '9' -> unless {
                 parseError(errors.Kind.InvalidCharacter, index!) -> return
             }
+            hasDigit! and value! == 0 -> if {
+                parseError(errors.Kind.InvalidPart, partStart!) -> return
+            }
             value! * 10 + Int(digit - '0') => value!
+            # After each digit, because a longer number does not fit into Int.
+            value! <= 255 -> unless {
+                parseError(errors.Kind.InvalidPart, partStart!) -> return
+            }
             true => hasDigit!
         }
         index! + 1 => index!
     }
     finishIpv4(parts![0], parts![1], parts![2], parts![3], part!)
+}
+
+# Whether a component that begins at `start` contains a dot.
+hasDot text: Text, start: UIntSize -> Bool {
+    start => index!
+    index! < (text -> len) and (text -> byte(index!)) != ':'
+        -> while {
+            (text -> byte(index!)) == '.' -> if { true -> return }
+            index! + 1 => index!
+        }
+    false
 }
 
 parseIpv6Body text: Text, indexStart: UIntSize, compressedStart: Int -> Result<Ipv6Address, ParseError> {
@@ -158,6 +174,20 @@ parseIpv6Body text: Text, indexStart: UIntSize, compressedStart: Int -> Result<I
     index! < length -> while {
         part! < 8 -> unless {
             parseIpv6Error(errors.Kind.WrongPartCount, index!) -> return
+        }
+        hasDot(text, index!) -> if {
+            part! <= 6 -> unless {
+                parseIpv6Error(errors.Kind.WrongPartCount, index!) -> return
+            }
+            text -> slice(index!, length - index!) => rest
+            parseIpv4(rest) -> when {
+                Ok(tail) { tail }
+                Err(error) { parseIpv6Error(error.kind, index! + error.offset) -> return }
+            } => tail
+            address! -> setIpv6Part(part!, UInt16(tail.a) * 256 + UInt16(tail.b))
+            address! -> setIpv6Part(part! + 1, UInt16(tail.c) * 256 + UInt16(tail.d))
+            part! + 2 => part!
+            break
         }
         index! => partStart
         0 => value!
@@ -223,7 +253,8 @@ parseIpv6Body text: Text, indexStart: UIntSize, compressedStart: Int -> Result<I
     Result<Ipv6Address, ParseError>.Ok(address!)
 }
 
-# Parses the numeric hexadecimal IPv6 forms, including one compressed `::`.
+# Parses the numeric IPv6 forms of RFC 4291 2.2: hexadecimal components, one
+# compressed `::`, and the last 32 bits as an IPv4 address.
 # Brackets belong to URI/authority syntax and zones belong to endpoint scope,
 # so neither is accepted here. No DNS lookup or ambient interface lookup occurs.
 public parseIpv6 text: Text -> Result<Ipv6Address, ParseError> {

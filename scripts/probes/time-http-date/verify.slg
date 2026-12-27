@@ -1,0 +1,62 @@
+import std.time as time
+import sys.file as file
+
+filled length: Int -> [UInt8; ~] {
+    [UInt8; ~] => bytes!
+    0 => index!
+    index! < length -> while {
+        bytes! -> push('-')
+        index! + 1 => index!
+    }
+    bytes!
+}
+
+# The buffer is longer than the text, so that a write behind the text would show.
+show millis: Long -> Unit uses Console, File {
+    filled(31) => bytes!
+    time.UtcInstant { unixMillis: millis } -> formatHttpDate(bytes!) -> when {
+        Ok(written) { "$millis $written " -> print }
+        Err(error) => error.kind -> when {
+            CalendarOutOfRange { "$millis out of range " -> print }
+            else { "$millis other error " -> print }
+        }
+    }
+    bytes! -> file.borrowBytes => text
+    text -> slice(0, 31) -> println
+}
+
+main {
+    # The example of RFC 9110, the ends of the calendar, and the days around leap days.
+    show(Long(784_111_777_000))
+    show(Long(0))
+    show(Long(-1))
+    show(Long(999))
+    show(Long(1_000))
+    show(Long(-62_135_596_800_000))
+    show(Long(-62_135_596_800_001))
+    show(Long(253_402_300_799_999))
+    show(Long(253_402_300_800_000))
+    show(Long(951_782_399_999))
+    show(Long(951_782_400_000))
+    show(Long(951_868_800_000))
+    show(Long(-2_203_891_200_000))
+    show(Long(4_107_542_400_000))
+    # Days and seconds over all of the calendar.
+    0 => index!
+    Long(-62_135_596_800_000) => millis!
+    index! < 800 -> while {
+        show(millis!)
+        millis! + Long(394_421_987_654) => millis!
+        index! + 1 => index!
+    }
+    filled(28) => short!
+    time.UtcInstant { unixMillis: 0 } -> formatHttpDate(short!) -> when {
+        Ok(_) { "written" -> println }
+        Err(error) => error.kind -> when {
+            InsufficientOutput { "too short" -> println }
+            else { "other error" -> println }
+        }
+    }
+    short! -> file.borrowBytes => text
+    text -> slice(0, 28) -> println
+}

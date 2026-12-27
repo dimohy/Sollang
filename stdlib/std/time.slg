@@ -159,6 +159,15 @@ calendarDateFromUnixDays unixDays: Long -> CalendarDate {
     CalendarDate { year: year!, month: month!, day: day }
 }
 
+# The name of a day, counted from Sunday, or of a month, counted from January.
+writeName output: mut [UInt8; ~], offset: Int, names: Text, number: Int -> Unit {
+    0 => index!
+    index! < 3 -> while {
+        names -> byte(UIntSize(number * 3 + index!)) => output[offset + index!]
+        index! + 1 => index!
+    }
+}
+
 writeTwoDigits output: mut [UInt8; ~], offset: Int, value: Long -> Unit {
     UInt8(value / 10 % 10) + '0' => output[offset]
     UInt8(value % 10) + '0' => output[offset + 1]
@@ -395,6 +404,52 @@ impl UtcInstant {
         writeThreeDigits(output, 20, millisecond)
         'Z' => output[23]
         Result<Int, Error>.Ok(24)
+    }
+
+    # Produces the form of a date in HTTP fields, `Sun, 06 Nov 1994 08:49:37 GMT`
+    # (IMF-fixdate, RFC 9110 5.6.7), which has 29 octets. The fraction of the second
+    # is dropped. Consults no clock, locale, time-zone database, or heap allocator.
+    public formatHttpDate: self, output: mut [UInt8; ~] -> Result<Int, Error> {
+        self.unixMillis < -62_135_596_800_000
+            or self.unixMillis > 253_402_300_799_999
+            -> if {
+                Result<Int, Error>.Err(Error {
+                    kind: model.ErrorKind.CalendarOutOfRange
+                }) -> return
+            }
+        (output -> len) >= 29 -> unless {
+            Result<Int, Error>.Err(Error { kind: model.ErrorKind.InsufficientOutput }) -> return
+        }
+
+        self.unixMillis / 86_400_000 => unixDays!
+        self.unixMillis % 86_400_000 => millisOfDay!
+        millisOfDay! < 0 -> if {
+            unixDays! - 1 => unixDays!
+            millisOfDay! + 86_400_000 => millisOfDay!
+        }
+        calendarDateFromUnixDays(unixDays!) => date
+        # The first day of 1970 was a Thursday.
+        Int((unixDays! % 7 + 11) % 7) => weekday
+
+        writeName(output, 0, "SunMonTueWedThuFriSat", weekday)
+        ',' => output[3]
+        ' ' => output[4]
+        writeTwoDigits(output, 5, date.day)
+        ' ' => output[7]
+        writeName(output, 8, "JanFebMarAprMayJunJulAugSepOctNovDec", Int(date.month) - 1)
+        ' ' => output[11]
+        writeFourDigits(output, 12, date.year)
+        ' ' => output[16]
+        writeTwoDigits(output, 17, millisOfDay! / 3_600_000)
+        ':' => output[19]
+        writeTwoDigits(output, 20, millisOfDay! % 3_600_000 / 60_000)
+        ':' => output[22]
+        writeTwoDigits(output, 23, millisOfDay! % 60_000 / 1_000)
+        ' ' => output[25]
+        'G' => output[26]
+        'M' => output[27]
+        'T' => output[28]
+        Result<Int, Error>.Ok(29)
     }
 
     public durationSince: self, earlier: UtcInstant -> Result<Duration, Error> {

@@ -1,0 +1,83 @@
+# The numeric address forms that std.net accepts, and those that it refuses.
+
+import std.io
+import std.net as net
+import std.uri as uri
+
+four text: Text -> Unit uses Console {
+    net.parseIpv4(text) -> when {
+        Ok(address) { "$text = $(address.a) $(address.b) $(address.c) $(address.d)" -> println }
+        Err(error) { "$text refused at $(error.offset)" -> println }
+    }
+}
+
+six text: Text -> Unit uses Console {
+    net.parseIpv6(text) -> when {
+        Ok(address) {
+            "$text = $(address.a) $(address.b) $(address.c) $(address.d) $(address.e) $(address.f) $(address.g) $(address.h)" -> println
+        }
+        Err(error) { "$text refused at $(error.offset)" -> println }
+    }
+}
+
+host text: Text -> Unit uses Console {
+    uri.parse(text, 200) -> when {
+        Ok(_) { "$text accepted" -> println }
+        Err(error) { "$text refused at $(error.offset)" -> println }
+    }
+}
+
+main {
+    four("0.0.0.0")
+    four("1.2.3.4")
+    four("255.255.255.255")
+    four("256.1.1.1")
+    four("1.2.3.300")
+    # Numbers that would wrap in 32 or 64 bits.
+    four("4294967297.1.1.1")
+    four("1.2.3.4294967295")
+    four("18446744073709551617.1.1.1")
+    # Octal for some systems.
+    four("01.2.3.4")
+    four("1.2.3.00")
+    four("1.2.3")
+    four("1.2.3.4.5")
+    four("1..3.4")
+    four("1.2.3.4.")
+    four(" 1.2.3.4")
+    four("+1.2.3.4")
+    four("")
+    six("::")
+    six("::1")
+    six("1::")
+    six("2001:db8::ff00:42:8329")
+    six("1:2:3:4:5:6:7:8")
+    six("1:2:3:4:5:6:7::")
+    six("1:2:3:4:5:6:7:8::")
+    six("::1:2:3:4:5:6:7:8")
+    six("1:2:3:4:5:6:7:8:9")
+    six("1::2::3")
+    six(":1:2:3:4:5:6:7")
+    six("1:2:3:4:5:6:7:")
+    six("00001::")
+    six("fffff::")
+    six("g::")
+    six("fe80::1%25eth0")
+    # The last 32 bits as an IPv4 address.
+    six("::ffff:192.0.2.128")
+    six("::1.2.3.4")
+    six("1:2:3:4:5:6:1.2.3.4")
+    six("1:2:3:4:5:1.2.3.4")
+    six("1:2:3:4:5:6:7:1.2.3.4")
+    six("::1.2.3.4:5")
+    six("1.2.3.4::")
+    six("::1.2.3")
+    six("::1.2.3.256")
+    six("::ffff:01.2.3.4")
+    six("1.2.3.4")
+    host("https://1.2.3.4/")
+    host("https://1.2.3.4294967295/")
+    host("https://01.2.3.4/")
+    host("https://[::ffff:1.2.3.4]:443/")
+    host("https://[::ffff:1.2.3.400]/")
+}

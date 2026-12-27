@@ -2091,6 +2091,12 @@ is pure: it does not allocate, read clocks, query locale/timezone settings, or
 serialize monotonic readings. Negative epoch values retain floor-based day and
 millisecond decomposition.
 
+`UtcInstant.formatHttpDate(output: mut [UInt8; ~]) -> Result<Int, Error>` writes
+the preferred date form of RFC 9110 section 5.6.7, for example
+`Sun, 06 Nov 1994 08:49:37 GMT`, which always has 29 bytes. The milliseconds are
+dropped, also before 1970. The range, the errors and the treatment of the buffer
+are those of `formatRfc3339`, with 29 bytes as the smallest buffer.
+
 The `std.time.ClockSource` trait has an associated `Reading` type and a
 borrowed `now` method. A specialization uses the effects of its concrete
 implementation. `ManualClock` and `MonotonicClock` produce `MonotonicInstant`.
@@ -2765,8 +2771,11 @@ endpoint! -> listen(identity)? => listener!
 stores eight 16-bit groups, while `Ipv6Endpoint` keeps `port`, `flowInfo`, and
 `scopeId` explicit. `std.net.Endpoint` is the common `V4`/`V6` value enum.
 `std.net.ipv6(text, port)` and `ipv6Scoped(text, port, scopeId)` are pure,
-fallible parsers: they accept hexadecimal groups and one `::` compression but
-perform no DNS lookup. URI brackets are not address bytes, and interface zones
+fallible parsers: they accept hexadecimal groups, one `::` compression and the
+IPv4 form of the last 32 bits (RFC 4291 section 2.2) but perform no DNS lookup.
+IPv4 text has four decimal numbers from 0 to 255 without leading zeros. Each digit
+is checked, so a number of any length is an error and never another address. URI
+brackets are not address bytes, and interface zones
 are endpoint scope metadata rather than part of `Ipv6Address`. Native socket
 listen, connect, UDP bind, and UDP send lower the common enum to a fixed 32-byte
 stack descriptor and support both address families without text conversion.
