@@ -174,6 +174,8 @@ Assert-VerificationCancellationNotRequested
 Assert-VerificationCancellationNotRequested
 & (Join-Path $PSScriptRoot "verify-http-server-contract.ps1") -RepositoryRoot $repoRoot
 Assert-VerificationCancellationNotRequested
+& (Join-Path $PSScriptRoot "verify-network-surface-contract.ps1") -RepositoryRoot $repoRoot
+Assert-VerificationCancellationNotRequested
 & (Join-Path $PSScriptRoot "verify-compiler-defects.ps1") -RepositoryRoot $repoRoot
 Assert-VerificationCancellationNotRequested
 & (Join-Path $PSScriptRoot "show-project-progress.ps1") -RepositoryRoot $repoRoot

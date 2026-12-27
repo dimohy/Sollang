@@ -86,6 +86,7 @@ Assert-LinuxStage3CancellationNotRequested
 & (Join-Path $PSScriptRoot "verify-http-request-writing-contract.ps1") -RepositoryRoot $repoRoot
 & (Join-Path $PSScriptRoot "verify-http-client-contract.ps1") -RepositoryRoot $repoRoot
 & (Join-Path $PSScriptRoot "verify-http-server-contract.ps1") -RepositoryRoot $repoRoot
+& (Join-Path $PSScriptRoot "verify-network-surface-contract.ps1") -RepositoryRoot $repoRoot
 $stageInputs = & {
     . (Join-Path $PSScriptRoot 'selfhost-stage-inputs.ps1')
     Get-SelfhostStageCompilationInputs -RepositoryRoot $repoRoot -Jobs $Jobs -HostPlatform linux

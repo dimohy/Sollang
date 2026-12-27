@@ -3770,6 +3770,7 @@ foreach ($name in @(
     "verify-async-result-propagation-contract.ps1"
     "verify-async-owned-array-cancellation-contract.ps1"
     "verify-http-server-contract.ps1"
+    "verify-network-surface-contract.ps1"
     "verify-socket-datagram-contract.ps1"
     "verify-socket-vectored-contract.ps1"
     "verify-socket-try-clone-contract.ps1"
@@ -3780,7 +3781,8 @@ foreach ($name in @(
     "verify-quic-stream-api-contract.ps1"
     "verify-cpu-target-contract.ps1"
 )) {
-    if ($CompilerStagePreflight -and $name -ceq "verify-http-server-contract.ps1") { continue }
+    if ($CompilerStagePreflight -and $name -cin @(
+        "verify-http-server-contract.ps1", "verify-network-surface-contract.ps1")) { continue }
     Invoke-CheckedContract -Name $name -Parameters $repositoryParameters
 }
 Invoke-CheckedContract -Name "verify-native-exact-source-closure-contract.ps1"
