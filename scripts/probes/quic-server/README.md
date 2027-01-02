@@ -31,6 +31,7 @@ The exit code is 0 when every case passed. The rest of this page is the contract
 | `update` | 0 | packets sent under one key before the server updates the keys; 0 leaves it to the limits of the cipher |
 | `retry` | 0 | 1 answers every first Initial packet with a Retry packet |
 | `busy` | 0 | milliseconds that the program works after every event, without a call of the library |
+| `connections` | 256 | maximum concurrent connections on the Sollang server. A new client can retry while a closing connection still occupies a slot. |
 
 The transport parameters announce these values unchanged. Versions 1 and 2 are accepted. The only application protocol is `echo`.
 

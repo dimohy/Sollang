@@ -551,6 +551,20 @@ impl Server {
         found!
     }
 
+    # Whether the slot of an ended connection becomes free soon: the program has to hear
+    # of the end first, or the last packet still waits for the socket.
+    awaitsRoom: self -> Bool {
+        0 => slot!
+        slot! < (self.entries -> len) -> while {
+            self.entries[slot!].number == 0 -> if { true -> return }
+            not (self.table[slot!].connection[0] -> isOpening)
+                and not (self.table[slot!].connection[0] -> isEstablished)
+                -> if { true -> return }
+            slot! + 1 => slot!
+        }
+        false
+    }
+
     # Forgets a connection.
     discard: mut self, slot: Int -> Unit {
         self -> takeOut(slot) => connection
@@ -839,7 +853,8 @@ impl Server {
             }
         unused >= 0 -> if { unused } else { self -> oldestUnfinished } => slot
         slot >= 0 -> unless {
-            self -> refuse(datagram, packet, source, errors.connectionRefused(), now)
+            # Clients seldom try again after a refusal, but they repeat a packet without answer.
+            self -> awaitsRoom -> unless { self -> refuse(datagram, packet, source, errors.connectionRefused(), now) }
             return
         }
         self -> createId(slot) -> when {

@@ -29,6 +29,7 @@ struct Settings {
     retry: Int
     # Milliseconds of other work after every event.
     busy: Int
+    connections: Int
 }
 
 # What a stream is for.
@@ -161,6 +162,10 @@ setting settings: mut Settings, name: Text, value: Int -> Bool {
         value => settings.busy
         true -> return
     }
+    name == "connections" -> if {
+        value => settings.connections
+        true -> return
+    }
     false
 }
 
@@ -178,6 +183,7 @@ readSettings: -> Option<Settings> uses Process {
         update: 0
         retry: 0
         busy: 0
+        connections: 256
     } => settings!
     process.arguments() => arguments
     UIntSize(1) => index!
@@ -808,6 +814,7 @@ listen settings: Settings -> Result<quic.Server, Text> uses Network, File, Rando
         connectionSendBuffer: options!.limits.connectionSendBuffer
     } => limits
     limits => options!.limits
+    settings.connections => options!.maxConnections
     time.milliseconds(Long(settings.idle)) -> when {
         Ok(value) { value => options!.idleTimeout }
         Err(_) {}

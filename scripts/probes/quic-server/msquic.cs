@@ -16,7 +16,7 @@ using System.Text;
 var options = new Dictionary<string, long>
 {
     ["port"] = 0, ["any"] = 0, ["seconds"] = 60, ["kind"] = 0, ["window"] = 1 << 20, ["streamwindow"] = 1 << 18,
-    ["bidi"] = 100, ["uni"] = 100, ["idle"] = 30_000, ["update"] = 0, ["retry"] = 0, ["busy"] = 0,
+    ["bidi"] = 100, ["uni"] = 100, ["idle"] = 30_000, ["update"] = 0, ["retry"] = 0, ["busy"] = 0, ["connections"] = 256,
 };
 foreach (var word in args)
 {

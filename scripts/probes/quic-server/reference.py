@@ -19,7 +19,7 @@ from aioquic.tls import Epoch
 from contract import pattern, read_identity, read_options, say
 
 DEFAULTS = {"port": 0, "any": 0, "seconds": 60, "kind": 0, "window": 1 << 20, "streamwindow": 1 << 18, "bidi": 100, "uni": 100,
-            "idle": 30_000, "update": 0, "retry": 0, "busy": 0}
+            "idle": 30_000, "update": 0, "retry": 0, "busy": 0, "connections": 256}
 SECRET = open("secret.bin", "rb").read() if os.path.exists("secret.bin") else os.urandom(32)
 
 

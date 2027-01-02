@@ -38,6 +38,7 @@ DIFFERENCES = {
         "sometimes the time that grows with the square of the number of gaps is too long": ["limit: gaps between all octets"],
         "it ignores packets after its close": ["close: a closed connection repeats its close and does nothing else"],
         "it reports the end of a connection only after the draining period": ["limit: ended connections keep nobody out"],
+        "the reference has no limit on concurrent connections": ["limit: a client that comes together with the end of the others"],
         "it leaves out no packet numbers": ["limit: an acknowledgement of a packet number that the server has left out"],
         "it sends nothing that would wake up a writer of OpenSSL": ["OpenSSL: an upload to a busy server with a small window"],
         "it sends nothing while it waits for credit": ["time: data that waits for credit keeps a connection open"],
@@ -58,7 +59,8 @@ DIFFERENCES = {
             "aioquic: key updates of the server", ".NET: key updates of the server", "OpenSSL: key updates of the server",
             "keys: key updates by the server", "keys: key updates by both sides",
             "aioquic: an Ed25519 certificate", "OpenSSL: an Ed25519 certificate", "setup: a certificate with an Ed25519 key"],
-        ".NET has no option for a busy program": ["OpenSSL: an upload to a busy server with a small window"],
+        ".NET has no option for a busy program": [
+            "OpenSSL: an upload to a busy server with a small window", "limit: a client that comes together with the end of the others"],
         ".NET gives nobody the data of a connection that the client has closed": ["close: a busy server and a client that closes after its data"],
         ".NET does not tell the version": [
             "version: version 2", "aioquic: version 2 and its key updates", "aioquic: version negotiation"],

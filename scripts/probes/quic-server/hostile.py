@@ -701,6 +701,21 @@ def ended_connections(world):
     world.echo(world.connect())
 
 
+@case("limit: a client that comes together with the end of the others", connections=2, busy=300)
+def change_of_clients(world):
+    """While the program works, both clients of a full server leave and a new one arrives, so the server reads all of that at once."""
+    clients = [world.connect(), world.connect()]
+    # A server that ignores the configured limit would also accept the last client.
+    extra = world.client()
+    extra.send_hello()
+    world.expect(extra, REFUSED)
+    clients[0].write_stream(clients[0].open_stream(), b"echo\nabc", True)
+    clients[0].rest(0.1)
+    for client in clients:
+        client.send(APPLICATION, close(0, application=True), repeat=False)
+    world.echo(world.connect())
+
+
 @case("limit: a retired identifier when the server has none left", hostile=True, cost=2)
 def last_identifier(world):
     """The client makes the server give up its spare identifier with an address that never answers, then retires the other

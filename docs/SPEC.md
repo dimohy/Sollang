@@ -5207,15 +5207,18 @@ Until a client has proven its address, at most three times the bytes that came f
 go to it. With `retryAfter` unfinished handshakes a new client first has to prove its
 address with a Retry packet. With `maxHandshakes` of them a client that has done so
 takes the place of the one that began first, and with `maxConnections` connections new
-clients are refused. `handshakeTimeout` ends a handshake for which the client has sent
-nothing for so long, or that is not complete after three times as long. A connection
-survives a change of the client's address once the client has answered at the new one
-(RFC 9000 section 9). The loss detection, the NewReno congestion control and the pacing
-follow RFC 9002. On a path that changes the order of packets, the limits after which a
-packet counts as lost grow up to 128 later packets and two round trips, and a reduction
-of the window is taken back when all packets that seemed lost have arrived. The keys are
-updated after `keyUpdateAfter` packets. When no update is possible, the connection ends
-with AEAD_LIMIT_REACHED before one key has protected more than 8,388,608 packets.
+clients are refused. If a connection has ended but its slot still holds a pending event
+or a final packet, the server drops the new Initial without refusing it. The client can
+retry when the server has delivered the event and released the slot.
+`handshakeTimeout` ends a handshake for which the client has sent nothing for so long,
+or that is not complete after three times as long. A connection survives a change of the
+client's address once the client has answered at the new one (RFC 9000 section 9). The
+loss detection, the NewReno congestion control and the pacing follow RFC 9002. On a path
+that changes the order of packets, the limits after which a packet counts as lost grow
+up to 128 later packets and two round trips, and a reduction of the window is taken back
+when all packets that seemed lost have arrived. The keys are updated after
+`keyUpdateAfter` packets. When no update is possible, the connection ends with
+AEAD_LIMIT_REACHED before one key has protected more than 8,388,608 packets.
 
 The answers of a server that is bound to `0.0.0.0` or `[::]` leave from the address
 that the system chooses. A machine with several addresses therefore needs one server
